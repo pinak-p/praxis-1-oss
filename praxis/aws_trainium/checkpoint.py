@@ -26,8 +26,8 @@ routed expert weights as ``float8_e4m3fn`` plus their ``*_scale`` tensors. The
 Neuron model built with ``routed_format='mxfp8'`` keeps them as ``uint8``
 buffers: the FP8 bytes are copied as they are, never cast.
 
-Each rank reads only its slice: a routed expert weight reads the 16 experts
-that the rank owns, a ShardSpec weight reads the rank's block along the split
+Each rank reads only its slice: a routed expert weight reads the experts
+that the rank owns (128 / ``TP_DEGREE``), a ShardSpec weight reads the rank's block along the split
 dimension, and a replicated tensor reads whole. These are the boxes of
 ``model.neuron.checkpoint._LocalShardPlanner``.
 """
@@ -42,9 +42,11 @@ from pathlib import Path
 
 import torch
 
+from praxis.aws_trainium.model import contract as _contract
+
 #: The positional layout of the Neuron policy (``SUPPORTED_LAYOUT_STAMP``).
 LAYOUT_STAMP = 20260924
-TP_DEGREE = 8
+TP_DEGREE = _contract.POLICY_WORKERS  # 8 on trn3, 4 on trn2.3xlarge (neuron.tp_degree)
 NUM_EXPERTS = 128
 HEAD_MODULES = ("action_encoder.w1", "embed_proprio", "head")
 
@@ -240,7 +242,9 @@ def plan_reads(model, ckpt: PraxisCheckpoint, meta=None) -> dict:
             local[0] = NUM_EXPERTS // TP_DEGREE
         elif entry.shard_dim is not None:
             if shape[entry.shard_dim] % TP_DEGREE:
-                problems.append(f"{key}: dim {entry.shard_dim} is not 8-way divisible")
+                problems.append(
+                    f"{key}: dim {entry.shard_dim} is not {TP_DEGREE}-way divisible"
+                )
             local[entry.shard_dim] //= TP_DEGREE
         if tuple(local) != tuple(tensor.shape):
             problems.append(

@@ -1,5 +1,7 @@
 from dataclasses import dataclass
 
+from praxis.aws_trainium.model.contract import POLICY_WORKERS
+
 MOE_TP_DEGREES = (1, 2, 4, 8)
 
 
@@ -16,8 +18,8 @@ def moe_tp_coordinates(rank, tp_degree):
     """
     if type(tp_degree) is not int or tp_degree not in MOE_TP_DEGREES:
         raise ValueError(f'Routed TP degree must be one of {MOE_TP_DEGREES}, not {tp_degree!r}')
-    if type(rank) is not int or rank not in range(8):
-        raise ValueError(f'Policy rank must be 0..7, not {rank!r}')
+    if type(rank) is not int or rank not in range(POLICY_WORKERS):
+        raise ValueError(f'Policy rank must be 0..POLICY_WORKERS-1, not {rank!r}')
     return rank // tp_degree, rank % tp_degree
 
 
@@ -61,7 +63,7 @@ class ExpertOwnershipPlan:
     def ids_for(self, name, rank):
         if name in self.layers:
             return self.layers[name][rank]
-        width = self.num_experts // 8
+        width = self.num_experts // POLICY_WORKERS
         return tuple(range(rank * width, (rank + 1) * width))
 
     def group_ids_for(self, name, rank, tp_degree=1):
@@ -86,21 +88,21 @@ def validate_expert_ownership_plan(value, *, expert_parallel_degree,
     if (not isinstance(value, dict) or value.get('schema_version') != 1
             or type(value.get('expert_parallel_degree')) is not int
             or value['expert_parallel_degree'] != expert_parallel_degree
-            or expert_parallel_degree != 8
+            or expert_parallel_degree != POLICY_WORKERS
             or value.get('checkpoint_metadata_sha256') != checkpoint_metadata_sha256):
         raise ValueError('Expert placement does not match this checkpoint and TP8/EP8')
     experts, layers = value.get('num_experts'), value.get('layers')
-    if (type(experts) is not int or experts <= 0 or experts % 8
+    if (type(experts) is not int or experts <= 0 or experts % POLICY_WORKERS
             or not layer_expert_counts or set(layer_expert_counts.values()) != {experts}
             or not isinstance(layers, dict) or not layers
             or not set(layers) <= set(layer_expert_counts)):
         raise ValueError('Expert placement layers/counts differ')
     result = {}
     for name, ranks in layers.items():
-        if not isinstance(ranks, (list, tuple)) or len(ranks) != 8:
+        if not isinstance(ranks, (list, tuple)) or len(ranks) != POLICY_WORKERS:
             raise ValueError('Placement must specify all eight ranks')
         ids = tuple(validate_owned_expert_ids(row, num_experts=experts,
-                    local_experts=experts // 8) for row in ranks)
+                    local_experts=experts // POLICY_WORKERS) for row in ranks)
         if sorted(i for row in ids for i in row) != list(range(experts)):
             raise ValueError('Placement must be a complete expert permutation')
         result[name] = ids

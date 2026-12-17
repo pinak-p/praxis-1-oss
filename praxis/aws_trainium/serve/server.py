@@ -73,17 +73,20 @@ import logging
 import os
 import secrets
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
-from pathlib import Path
 
 import uvicorn
-import yaml
 from fastapi import FastAPI, WebSocket
 
 from praxis import robot_io
 from praxis.aws_trainium.pipeline import SamplerSettings, TrainiumPipeline
+from praxis.aws_trainium.serve.config import (  # noqa: F401  (re-exported)
+    NEURON_DEFAULTS,
+    load_config,
+    neuron_settings,
+)
 from praxis.aws_trainium.serve.policy import (
     ChunkBudgetExhausted,
     PolicyFactory,
@@ -322,30 +325,6 @@ async def _refuse(websocket: WebSocket, reason: str) -> None:
     await websocket.close(code=1008, reason=reason[:100])
 
 
-def load_config(path: str | Path, overrides: Sequence[str] = ()) -> dict:
-    """Read a YAML config and apply ``key.sub=value`` overrides (YAML values)."""
-    cfg = yaml.safe_load(Path(path).read_text())
-    for item in overrides:
-        key, value = item.split("=", 1)
-        node = cfg
-        parts = key.split(".")
-        for p in parts[:-1]:
-            node = node.setdefault(p, {})
-        node[parts[-1]] = yaml.safe_load(value)
-    return cfg
-
-
-#: The defaults of the ``neuron`` block of a serve config.
-NEURON_DEFAULTS: dict = {
-    "platform_target": "auto",
-    "cache": "outputs/neuron_cache",
-    "text_capacity": 64,
-    "text_key_pack": True,
-    "layout": "shared",
-    "core_offsets": [0, 8],
-}
-
-
 def build_factory(cfg: dict) -> PolicyFactory:
     """Start the Neuron workers of a serve config and return its policy factory.
 
@@ -353,20 +332,25 @@ def build_factory(cfg: dict) -> PolicyFactory:
     config must match the checkpoint, else the boot fails. The ``neuron``
     block sets the platform target (``auto``, ``trn2`` or ``trn3``), the
     compile cache, the text capacity of the policy, the placement of the
-    context depths on worker groups of 8 cores (``layout``: ``shared``, one
+    context depths on worker groups of ``tp_degree`` cores (``layout``: ``shared``, one
     group for every depth, or ``per_depth``, one group per depth) and the
     first core of each group (``core_offsets``; ``shared`` uses the first).
+    ``tp_degree`` (8 on trn3, 4 on one trn2.3xlarge) is set before the model
+    modules import.
     """
     from praxis.aws_trainium.environment import resolve_platform_target
     from praxis.aws_trainium.runtime import NeuronEngine
     from praxis.aws_trainium.text import CPUTextEncoder
 
     m, s = cfg["model"], cfg["sampler"]
-    n = {**NEURON_DEFAULTS, **(cfg.get("neuron") or {})}
-    unknown = sorted(set(n) - set(NEURON_DEFAULTS))
-    if unknown:
+    n = neuron_settings(cfg)
+    from praxis.aws_trainium.model import contract
+
+    if contract.POLICY_WORKERS != n["tp_degree"]:
         raise ValueError(
-            f"Unknown neuron settings {unknown}; known: {sorted(NEURON_DEFAULTS)}"
+            f"neuron.tp_degree is {n['tp_degree']}, but the model modules are "
+            f"loaded with {contract.POLICY_WORKERS}: set the degree before the "
+            "first import (python -m praxis.aws_trainium.serve does)."
         )
     sampler = SamplerSettings.from_config(s)
     session = dict(cfg.get("session") or {})

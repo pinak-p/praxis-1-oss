@@ -97,7 +97,7 @@ LAYOUT = layout_from_contract() if enabled() else None
 
 def validate_configuration():
     if not enabled(): return
-    if LAYOUT != layout_from_contract() or LAYOUT.degree != 8:
+    if LAYOUT != layout_from_contract() or LAYOUT.degree not in (4, 8):
         raise ValueError('Decoder CP geometry changed after module initialization')
     required = dict(native_flash_attention=True, qkv_projection_kernel=True,
                     mlp_projection_kernel=False, output_projection_kernel=False,

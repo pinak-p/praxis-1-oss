@@ -1,5 +1,7 @@
 """Fixed model and benchmark specification; importing this must not load Torch."""
 
+from praxis.aws_trainium.parallelism import tp_degree_from_env
+
 TRUNK_DIM = 3072
 TEXT_DIM = 2048
 REGISTER_TOKENS = 4
@@ -46,8 +48,11 @@ WARMUP_SESSIONS = 1
 REQUESTS = 8
 HISTORY_COUNTS = tuple(min(index, MAX_HISTORY) for index in range(REQUESTS))
 FUTURE_CHUNKS = 1
-POLICY_WORKERS = 8
-VAE_WORKERS = 8
+# The TP/EP degree: 8 on trn3, 4 on one trn2.3xlarge. It comes from the
+# environment (neuron.tp_degree of the serve config sets it before this import,
+# see praxis.aws_trainium.parallelism).
+POLICY_WORKERS = tp_degree_from_env()
+VAE_WORKERS = POLICY_WORKERS
 WORLD_SIZE = POLICY_WORKERS + VAE_WORKERS
 PHYSICAL_DEVICES = (0, 1, 2, 3)
 EXPERT_TOKEN_CHUNK_SIZE = 8192

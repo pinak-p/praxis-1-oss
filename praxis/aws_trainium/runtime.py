@@ -6,10 +6,10 @@ context depths (0 and 1 for ``max_context_chunks: 1``) on groups by its
 ``layout``:
 
 - ``shared``: one group serves every depth, on the cores ``core_offsets[0]
-  .. core_offsets[0] + 7``. Each worker holds one model per depth on one copy
+  .. core_offsets[0] + WORKERS - 1`` (WORKERS is ``neuron.tp_degree``: 8, or 4 on a trn2.3xlarge). Each worker holds one model per depth on one copy
   of the weights.
 - ``per_depth``: one group per depth; group ``i`` takes the cores
-  ``core_offsets[i] .. core_offsets[i] + 7``, and each group loads the
+  ``core_offsets[i] .. core_offsets[i] + WORKERS - 1``, and each group loads the
   checkpoint. The groups load at the same time.
 
 The server process keeps no Neuron state: it
@@ -31,10 +31,11 @@ import torch
 from torch import Tensor
 
 from praxis.aws_trainium import worker as worker_module
+from praxis.aws_trainium.model.contract import POLICY_WORKERS
 
 logger = logging.getLogger(__name__)
 
-WORKERS = 8
+WORKERS = POLICY_WORKERS
 FRAME_BYTES = worker_module.MAX_FRAMES * 3 * 256 * 1248
 STARTUP_TIMEOUT_S = 3600
 #: The first call of each shape compiles its graphs (minutes on a cold cache).
@@ -213,7 +214,7 @@ class NeuronEngine:
         platform_target: str,
         text_capacity: int,
         depths: tuple[int, ...] = (0, 1),
-        core_offsets: tuple[int, ...] = (0, 8),
+        core_offsets: tuple[int, ...] = (0, WORKERS),
         padded_text: bool = True,
         text_key_pack: bool = True,
         layout: str = "shared",

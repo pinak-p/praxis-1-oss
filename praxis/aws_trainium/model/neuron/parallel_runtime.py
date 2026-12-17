@@ -72,7 +72,7 @@ def _partitions(layout):
         yield 'cfg', layout.cfg_partitions
 
 
-def register_replica_groups(tp_size=8, cp_size=1):
+def register_replica_groups(tp_size=POLICY_WORKERS, cp_size=1):
     """Register only this runtime's live groups, retaining TP8/SP1 constraints."""
     from torch_neuronx.distributed import mesh_registry
     if (tp_size, cp_size) != (POLICY_WORKERS, 1) or _LAYOUT is None:
@@ -121,7 +121,7 @@ def initialize_parallel_runtime(rank, init_method, *, layout=SEPARATE_LAYOUT, co
     if (_STARTED or _GROUPS or _OWNED or _REGISTRY_NAMES
             or type(rank) is not int or rank not in layout.ranks):
         raise RuntimeError('Require one native rank per fresh process')
-    if (POLICY_WORKERS, VAE_WORKERS) != (8, 8):
+    if POLICY_WORKERS != VAE_WORKERS or POLICY_WORKERS not in (4, 8):
         raise RuntimeError('Require policy TP8 and VAE width-TP8')
     if os.environ.get('NEURON_LOGICAL_NC_CONFIG') != '2' or os.environ.get('TORCH_NEURONX_SPMD_DISABLE') == '1':
         raise RuntimeError('Require LNC2 and enabled compiler replica metadata')

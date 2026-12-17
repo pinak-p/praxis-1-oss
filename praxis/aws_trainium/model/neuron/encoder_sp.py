@@ -20,7 +20,7 @@ def initialize_encoder(model,device):
     core=model.denoiser.encoder.core
     core._encoder_sp_enabled=enabled()
     if not core._encoder_sp_enabled:return
-    if (not model.denoiser.encoder._target_prefix_reuse or POLICY_WORKERS!=8
+    if (not model.denoiser.encoder._target_prefix_reuse or POLICY_WORKERS not in (4,8)
             or contract.ENABLED_FEATURES.get('moe_kernel')!='nkilib_i'):
         raise ValueError('Encoder SP requires the qualified BF16 TP8/EP8 prefix path')
     core.register_buffer('_sp_rank',sp_rank_tensor(device),persistent=False)
@@ -38,8 +38,8 @@ def bind_encoder_forward(model):
     first=g.global_tokens+(g.depth+1)*g.chunk_tokens
     captured.encoder_sequence_parallel=True
     captured.encoder_sp_layers=len(core.blocks)
-    captured.encoder_sp_passes=((first,get_sp_padded_len(first)//8),
-                               (g.chunk_tokens,get_sp_padded_len(g.chunk_tokens)//8))
+    captured.encoder_sp_passes=((first,get_sp_padded_len(first)//POLICY_WORKERS),
+                               (g.chunk_tokens,get_sp_padded_len(g.chunk_tokens)//POLICY_WORKERS))
     captured.encoder_sp_prefix_kv_rows=g.global_tokens+g.depth*g.chunk_tokens
     captured.encoder_sp_canonical_tap_rows=first
     model.denoiser.encoder.forward=captured

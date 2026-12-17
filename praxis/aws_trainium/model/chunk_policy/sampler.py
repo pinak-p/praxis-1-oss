@@ -94,8 +94,8 @@ def execution_witness(model, *, prefix_prepared, video_dtype, action_dtype, proj
         encoder_prefix_reuse=bool(encoder._target_prefix_reuse),
         encoder_prefix_preparation=prefix_prepared,
         policy_parallelism=f'encoder {encoder_mode}{workers} / decoder {decoder_mode}{workers} / MoE EP{ep}',
-        encoder_step0_cp8=encoder_cp and workers == 8,
-        decoder_cp8=decoder_cp and workers == 8,
+        encoder_step0_cp8=encoder_cp and workers in (4, 8),
+        decoder_cp8=decoder_cp and workers in (4, 8),
         routed_experts=uniform(routed_formats), dense_ffn=uniform(dense_formats),
         action_projection_cache=type(projection_cache).__name__,
         # These name fixed algorithms executed by this sampler, not optional flags.

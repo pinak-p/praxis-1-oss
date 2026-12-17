@@ -241,7 +241,17 @@ own. A robot client on another machine reaches it through an SSH tunnel
 (`ssh -L 8000:127.0.0.1:8000 <trainium-host>`), at
 `ws://127.0.0.1:8000/api/v1/session`.
 
-The boot starts 8 worker processes (16 with `neuron.layout: per_depth`),
+On one trn2.3xlarge (4 LNC2 cores) serve at TP/EP 4 with the BF16 checkpoint.
+`configs/serve_yam_trn2.yaml` sets `neuron.tp_degree: 4`; any config does it
+with `--tp-degree 4` or `--set neuron.tp_degree=4`:
+
+```bash
+python -m praxis.aws_trainium.serve --config praxis/aws_trainium/configs/serve_yam_trn2.yaml \
+    --set model.checkpoint=... --set model.vae_weights=... --set model.text_encoder=...
+```
+
+The boot starts 8 worker processes (16 with `neuron.layout: per_depth`; 4 at
+`neuron.tp_degree: 4`),
 loads the checkpoint and runs the warmup, which compiles the graphs of both
 depths. Keep `neuron.cache`
 between boots: a warm cache skips the compilation.
@@ -272,7 +282,8 @@ the host; it has not been tested on Trainium. A prompt longer than
 | `neuron.text_capacity` | 64 | The prompt tokens that the compiled policy holds. |
 | `neuron.text_key_pack` | `on` | The NKI text key packing. |
 | `neuron.layout` | `shared` | `shared`: one worker group for every depth (2 chips). `per_depth`: one group per depth (4 chips). |
-| `neuron.core_offsets` | `[0, 8]` | The first LNC2 core of each worker group: `shared` uses the first, `per_depth` one per depth. |
+| `neuron.tp_degree` | 8 | The tensor- and expert-parallel degree, so the cores of a worker group: 8 on trn3, 4 on one trn2.3xlarge (4 LNC2 cores, BF16 checkpoint). The entry point sets it before the model modules import. |
+| `neuron.core_offsets` | `[0, tp_degree]` | The first LNC2 core of each worker group: `shared` uses the first, `per_depth` one per depth. |
 
 ## Operation notes
 

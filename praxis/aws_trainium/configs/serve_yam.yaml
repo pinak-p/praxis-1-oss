@@ -15,7 +15,8 @@ neuron:
   text_key_pack: on            # pack the valid text keys with the NKI kernel
   layout: shared               # shared: one worker group (8 LNC2 cores, 2 chips) serves depths 0 and 1;
                                # per_depth: one group per depth (16 cores, 4 chips)
-  core_offsets: [0, 8]         # first LNC2 core of each worker group (shared uses the first)
+  tp_degree: 8                 # TP and EP degree: 8 on trn3, 4 on one trn2.3xlarge (serve_yam_trn2.yaml)
+  core_offsets: [0, 8]         # first LNC2 core of each worker group (shared uses the first); default [0, tp_degree]
 sampler:
   num_steps: 2           # Euler steps per chunk (Neuron: 2)
   cfg_scale: 1.0         # text guidance scale of the actions (Neuron: 1.0)

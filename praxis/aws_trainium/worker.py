@@ -218,12 +218,14 @@ def main(rank: int, connection, config: dict, frame_buffer) -> None:
                 config["vae"], device=device, pixel_height=256
             )
             gather = make_native_all_gather(
-                get_tp_group().device_group, degree=8, compile_backend="neuron"
+                get_tp_group().device_group,
+                degree=contract.POLICY_WORKERS,
+                compile_backend="neuron",
             )
             configure_width_parallel(vae, tp_rank=rank, gather_fn=gather)
             uploader = PolicyRankFrameUploader(
                 device=device,
-                pixel_span=WidthPartition(8, rank).pixel_span,
+                pixel_span=WidthPartition(contract.POLICY_WORKERS, rank).pixel_span,
                 pixel_height=256,
             )
         frames_all = torch.frombuffer(frame_buffer, dtype=torch.uint8).reshape(

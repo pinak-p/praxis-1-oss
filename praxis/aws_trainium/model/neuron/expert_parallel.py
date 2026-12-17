@@ -302,16 +302,17 @@ def make_runway_partials(num_experts=128, *, guard_only=False, tp_degree=1, kern
     return native
 
 def shard_shared_weights(gate_up, down, rank):
-    if type(rank) is not int or rank not in range(8):
-        raise ValueError('Require shared-hidden TP rank0..7')
+    if type(rank) is not int or rank not in range(contract.POLICY_WORKERS):
+        raise ValueError('Require shared-hidden TP rank in range(POLICY_WORKERS)')
     if (gate_up.ndim != 2 or down.ndim != 2 or gate_up.device != down.device
             or gate_up.device.type == 'meta' or gate_up.dtype != torch.bfloat16
             or down.dtype != torch.bfloat16):
         raise ValueError('Require loaded matching BF16 shared matrices')
     hidden, channels = down.shape
-    if hidden < 8 or hidden % 8 or channels < 1 or gate_up.shape != (channels, 2 * hidden):
-        raise ValueError('Require packed gate/up with TP8-divisible hidden geometry')
-    start, stop = rank * (hidden // 8), (rank + 1) * (hidden // 8)
+    n = contract.POLICY_WORKERS
+    if hidden < n or hidden % n or channels < 1 or gate_up.shape != (channels, 2 * hidden):
+        raise ValueError('Require packed gate/up with TP-divisible hidden geometry')
+    start, stop = rank * (hidden // n), (rank + 1) * (hidden // n)
     # Keep checkpoint parameters intact; both local BF16 matrices own storage.
     # Slice on host: device slicing compiles one copy program per layout.
     host_gu, host_down = gate_up.detach().cpu(), down.detach().cpu()

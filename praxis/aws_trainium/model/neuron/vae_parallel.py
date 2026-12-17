@@ -1,6 +1,7 @@
 from __future__ import annotations
 from dataclasses import dataclass
 import types
+from praxis.aws_trainium.model.contract import POLICY_WORKERS
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -15,7 +16,7 @@ class WidthPartition:
     pixel_width: int = 1248
 
     def __post_init__(self):
-        if self.degree != 8 or self.pixel_width != 1248 or type(self.rank) is not int or (not 0 <= self.rank < 8):
+        if self.degree != POLICY_WORKERS or self.pixel_width != 1248 or type(self.rank) is not int or (not 0 <= self.rank < self.degree):
             raise ValueError('Require width TP8 over1248 pixels')
 
     @property
@@ -49,12 +50,12 @@ def exchange_width_halos(value, plan, gather_fn, *, left=True, right=True, halo_
     if halo_width not in (1, 2, 4) or value.shape[-1] < halo_width:
         raise ValueError('Invalid fixed encoder halo')
     packet = (torch.stack((value[..., 0], value[..., -1]), dim=-1) if halo_width == 1 else torch.cat((value[..., :halo_width], value[..., -halo_width:]), dim=-1)).contiguous()
-    gathered = _validate_gather(packet, gather_fn(packet), 8)
+    gathered = _validate_gather(packet, gather_fn(packet), plan.degree)
     pieces = []
     if left and plan.rank > 0:
         pieces.append(gathered[plan.rank - 1, ..., halo_width:])
     pieces.append(value)
-    if right and plan.rank < 7:
+    if right and plan.rank < plan.degree - 1:
         pieces.append(gathered[plan.rank + 1, ..., :halo_width])
     return torch.cat(pieces, dim=-1).contiguous()
 
@@ -84,7 +85,7 @@ def width_stride2_resample(module, value, plan, gather_fn, original_forward):
         # and the runtime rejects the mismatched peers. The zeroed column stands in
         # for the one the resample's own right zero-pad adds otherwise.
         packet = torch.stack((value[..., 0], value[..., -1]), dim=-1).contiguous()
-        gathered = _validate_gather(packet, gather_fn(packet), 8)
+        gathered = _validate_gather(packet, gather_fn(packet), plan.degree)
         extended = torch.cat((value, gathered[0, ..., :1] * 0), dim=-1).contiguous()
     else:
         extended = exchange_width_halos(value, plan, gather_fn, left=False)
@@ -213,7 +214,7 @@ class WidthParallelChunk:
         self._validate_chunk(pixels)
         return self.core(frame_major_chunk(pixels), *feature_cache)
 
-def parallelize_encoder_chunk(core, *, tp_rank, tp_degree=8, gather_fn, pixel_width=1248, compile_backend='neuron'):
+def parallelize_encoder_chunk(core, *, tp_rank, tp_degree=POLICY_WORKERS, gather_fn, pixel_width=1248, compile_backend='neuron'):
     if compile_backend != 'neuron':
         raise ValueError('Require fixed native stage-domain NKI encoder')
     plan = WidthPartition(tp_degree, tp_rank, pixel_width)
@@ -255,15 +256,15 @@ def parallelize_encoder_chunk(core, *, tp_rank, tp_degree=8, gather_fn, pixel_wi
 
 def make_native_all_gather(group, *, degree, compile_backend):
     """Tensor-only collective captured inside the whole temporal-chunk graph."""
-    if degree != 8 or compile_backend != 'neuron':
+    if degree != POLICY_WORKERS or compile_backend != 'neuron':
         raise ValueError('Require the native width-TP8 gather')
     import torch.distributed as dist
 
     def gather(packet):
         flat = packet.contiguous().reshape(-1)
-        output = torch.empty((8 * flat.numel(),), dtype=packet.dtype, device=packet.device)
+        output = torch.empty((degree * flat.numel(),), dtype=packet.dtype, device=packet.device)
         dist.all_gather_into_tensor(output, flat, group=group)
-        return output.reshape(8, *packet.shape)
+        return output.reshape(degree, *packet.shape)
     return gather
 
 
