@@ -48,6 +48,7 @@ import torch
 from torch import Tensor
 
 from praxis import bimanual
+from praxis.aws_trainium import trace
 from praxis.aws_trainium.text import CPUTextEncoder, pad_text
 from praxis.checkpoint import model_variant
 from praxis.robot_io import NormStats, text_encoder_prompt
@@ -696,30 +697,34 @@ class Session:
     def step(self, obs: dict, executed_rows: int | None = None) -> StepResult:
         """Run one policy call on ``obs`` and return the commands of the chunk."""
         state = self.state
-        t0 = time.perf_counter()
+        t0 = time.monotonic()
         if self.memo is None:
             inputs = state.prepare(obs, executed_rows)
-            t1 = time.perf_counter()
+            t1 = time.monotonic()
             actions, text = self._sample(inputs)
         else:
             self.plan_result = None
             try:
                 inputs = state.prepare(obs, executed_rows)
-                t1 = time.perf_counter()
+                t1 = time.monotonic()
                 self.memo_hits = self.memo.hits
                 actions, text = self._sample(inputs)
             finally:
                 self.drop_plan()
-        t2 = time.perf_counter()
+        t2 = time.monotonic()
         commands = state.finish(inputs, actions)
         rows, rel = state.decode_actions(inputs, actions)
+        t3 = time.monotonic()
         # Host and Neuron time of this call: the rig prepare (canvas, VAE
         # encodes, proprio), the sampler call, and the command decoding.
         self.timings = {
             "prepare_ms": (t1 - t0) * 1e3,
             "sample_ms": (t2 - t1) * 1e3,
-            "decode_ms": (time.perf_counter() - t2) * 1e3,
+            "decode_ms": (t3 - t2) * 1e3,
         }
+        trace.RECORDER.add("prepare", "infer", t0, t1)
+        trace.RECORDER.add("sample", "infer", t1, t2)
+        trace.RECORDER.add("decode", "infer", t2, t3)
         return StepResult(
             commands=commands,
             action_rows_norm=rows,

@@ -31,6 +31,7 @@ from pathlib import Path
 import torch
 from torch import Tensor
 
+from praxis.aws_trainium import trace
 from praxis.aws_trainium import worker as worker_module
 from praxis.aws_trainium.model.contract import POLICY_WORKERS
 
@@ -80,7 +81,7 @@ class WorkerGroup:
         self.failed: str | None = None
         self._ids = 0
         self.last_phases: dict[str, float] = {}
-        self._pending: tuple[int, float] | None = None
+        self._pending: tuple[int, float, str] | None = None
         self.last_pending_seconds = 0.0
         self.last_pending_wait = 0.0
         self._lock = threading.RLock()
@@ -144,11 +145,13 @@ class WorkerGroup:
         """
         with self._lock:
             self.wait()
+            t0 = time.monotonic()
             self._ids += 1
             request = dict(op=op, id=self._ids, **payload)
             for conn in self.connections:
                 conn.send(request)
-            self._pending = (self._ids, time.monotonic())
+            self._pending = (self._ids, time.monotonic(), op)
+            trace.RECORDER.add("submit " + op, "infer", t0, time.monotonic())
             return self._ids
 
     def wait(self) -> dict[int, dict] | None:
@@ -158,24 +161,32 @@ class WorkerGroup:
                 raise WorkerError(self.failed)
             if self._pending is None:
                 return None
-            ident, started = self._pending
+            ident, started, op = self._pending
             self._pending = None
+            t0 = time.monotonic()
             results = self._collect("result", ident)
+            t1 = time.monotonic()
             self.last_pending_seconds = max(r["seconds"] for r in results.values())
-            self.last_pending_wait = time.monotonic() - started
+            self.last_pending_wait = t1 - started
             self.last_phases = results[0].get("phases") or {}
+            # The wait of the caller for the submitted operation to end.
+            trace.RECORDER.add("wait " + op, "infer", t0, t1)
+            trace.RECORDER.extend(results[0].get("events"))
             return results
 
     def call(self, op: str, **payload) -> tuple[object, float]:
         """Run one operation on all 8 workers; return rank 0's value and the max seconds."""
         with self._lock:
             self.wait()
+            t0 = time.monotonic()
             self._ids += 1
             request = dict(op=op, id=self._ids, **payload)
             for conn in self.connections:
                 conn.send(request)
             results = self._collect("result", self._ids)
             self.last_phases = results[0].get("phases") or {}
+            trace.RECORDER.add("call " + op, "infer", t0, time.monotonic())
+            trace.RECORDER.extend(results[0].get("events"))
             return results[0]["value"], max(r["seconds"] for r in results.values())
 
     def encode(self, frames: Tensor) -> tuple[Tensor, float]:

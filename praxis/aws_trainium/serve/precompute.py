@@ -70,6 +70,7 @@ from collections.abc import Callable
 import torch
 from torch import Tensor
 
+from praxis.aws_trainium import trace
 from praxis.aws_trainium.pipeline import NeuronStreamEncode, Session
 from praxis.serve.periodic import SampleHistory
 
@@ -271,11 +272,14 @@ class NextWindow:
             if row is None:
                 self._skip = True
                 return
-            frame = self.session.state.frame_clip(row)
+            with trace.span("canvas"):
+                frame = self.session.state.frame_clip(row)
             if not self._frames:
-                self._anchor = memo.store(frame)
+                with trace.span("anchor encode"):
+                    self._anchor = memo.store(frame)
             self._frames.append(frame)
-            self._encode.add(frame)
+            with trace.span("window row"):
+                self._encode.add(frame)
             self._next_row -= 1
         if self._next_row == 0:
             self._plan(obs, when)
@@ -284,14 +288,16 @@ class NextWindow:
         memo = self.session.memo
         assert memo is not None and self._encode is not None
         assert self._anchor is not None
-        latent = self._encode.latent()
+        with trace.span("window latent"):
+            latent = self._encode.latent()
         memo.put(torch.cat(self._frames, dim=2), latent)
         self._frames = []
         self._encode = None
         n = self.session.state.stream.lat_per_chunk
         cleans = [latent.narrow(-3, k * n, n).contiguous() for k in range(self._depth)]
         state = self.session.state
-        self.session.plan(
-            self._anchor, cleans, prompt_of(obs, state.prompt), self.skip_last_video
-        )
+        with trace.span("plan"):
+            self.session.plan(
+                self._anchor, cleans, prompt_of(obs, state.prompt), self.skip_last_video
+            )
         self.planned = when

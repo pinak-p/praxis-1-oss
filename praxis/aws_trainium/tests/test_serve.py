@@ -581,3 +581,35 @@ def test_periodic_chunked_equals_the_chunked_client(tmp_path) -> None:
         obs["task"] = PROMPT
         want.append(chunked.select_action(obs))
     _same_rows(want, got)
+
+
+def test_the_traced_client_lines_hold_the_spans(server, monkeypatch, capsys) -> None:
+    """client.py --trace against a traced server: one line per sample, with spans."""
+    import json
+
+    from praxis.aws_trainium import trace
+    from praxis.aws_trainium.serve.benchmarks import client, timeline
+
+    url, _engine = server
+    monkeypatch.setattr(trace.RECORDER, "on", True)
+    trace.RECORDER.drain()
+    client.periodic_chunked(url, 1, 90, client.PROMPT, paced=False, trace=True)
+    lines = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+    assert [ln["sample"] for ln in lines] == list(range(90))
+    for ln in lines:
+        assert ln["t_serialize"] <= ln["t_send"] <= ln["recv_t"] <= ln["t_recv"]
+    events = [e for ln in lines for e in ln["events"]]
+    assert all(e["t0"] <= e["t1"] for e in events)
+    names = {e["n"] for e in events}
+    host = {"deserialize", "queue", "policy", "reply", "restack", "step"}
+    precompute = {"canvas", "anchor encode", "window row", "window latent", "plan"}
+    assert names >= host | precompute | {"prepare", "sample", "decode"}
+    assert {e["l"] for e in events} <= {"server", "infer", "neuron"}
+    # The chart picks a hit and its previous prediction in the session.
+    mine, target, prev = timeline.pick(lines, None, None)
+    assert target["rtc_plan"] == "hit" and prev is not None
+    assert prev["sample"] < target["sample"]
+    spans = timeline.spans_of(mine)
+    assert {sp.lane for sp in spans} >= {"client", "server", "infer"}
+    monkeypatch.setattr(trace.RECORDER, "on", False)
+    trace.RECORDER.drain()

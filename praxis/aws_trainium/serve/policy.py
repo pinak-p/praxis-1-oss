@@ -65,6 +65,7 @@ from pathlib import Path
 import numpy as np
 
 from praxis import bimanual, robot_io, single_arm, so101
+from praxis.aws_trainium import trace
 from praxis.aws_trainium.pipeline import RIGS, StepResult
 from praxis.aws_trainium.pipeline import TrainiumPipeline as PraxisPipeline
 from praxis.aws_trainium.serve import precompute
@@ -847,7 +848,8 @@ class ServedPolicy:
             raise ChunkBudgetExhausted(
                 f"max_chunks_per_episode={self.max_chunks} reached"
             )
-        call_obs = hist.stacked(obs, index)
+        with trace.span("restack"):
+            call_obs = hist.stacked(obs, index)
         if self._pending_reset:
             call_obs["reset_context"] = True
             self._pending_reset = False
@@ -898,7 +900,8 @@ class ServedPolicy:
                 ahead.drop()
             else:
                 early = ahead.before_prediction(obs, index)
-        res = self.session.step(call_obs, executed_rows=executed)
+        with trace.span("step"):
+            res = self.session.step(call_obs, executed_rows=executed)
         rows = res.commands
         if self.smoothing in ("savgol", "sg"):
             rows = self._smoothed(res)

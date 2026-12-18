@@ -38,6 +38,17 @@ Operations, sent to all 8 workers of a group over their pipes. ``sample``,
   ingest into an ended stream answers False, and a complete answers None,
   so a lost stream costs the caller a fallback encode, not the worker.
 - ``stop``: shut the runtime down.
+
+With ``PRAXIS_TRN_TRACE=1`` or ``PRAXIS_TRN_PHASE_TIMING=1``
+(:mod:`praxis.aws_trainium.trace`), the answer of rank 0 holds the
+``events`` of the operation: its span, and with phase timing the span of
+each phase, each one after a device synchronization:
+
+- ``vae 0``, ``vae 1-4``, ...: one VAE causal group (the first frame of the
+  window alone, then groups of 4). The numbers are the frames of the window.
+- ``E0``, ``D0``, ``E1``: the encoder and decoder passes of the trunk.
+- ``expert_kv``: the expert cross K/V of both Euler steps.
+- ``A0``, ``A1``: the two action expert steps.
 """
 
 from __future__ import annotations
@@ -48,6 +59,8 @@ import os
 import time
 import traceback
 from pathlib import Path
+
+from praxis.aws_trainium import trace
 
 FRAME_SHAPE = (3, 256, 1248)
 MAX_FRAMES = 69
@@ -270,6 +283,7 @@ def main(rank: int, connection, config: dict, frame_buffer) -> None:
                     f"A VAE window has 1, 21, 45 or 69 frames, not {count}"
                 )
             frames = frames_all[:count].clone()
+            vae_cursor[0] = 0
             if count == 1:
                 stream = PolicyVAEStream(vae, uploader, total_frames=1)
             else:
@@ -308,6 +322,7 @@ def main(rank: int, connection, config: dict, frame_buffer) -> None:
             ):
                 end_stream(key)
                 return False
+            vae_cursor[0] = stream.encoded_frames
             stream.ingest(frames_all[:count].clone())
             return True
 
@@ -326,20 +341,75 @@ def main(rank: int, connection, config: dict, frame_buffer) -> None:
                 if stream is not None:
                     stream.close()
                 return None
+            vae_cursor[0] = stream.encoded_frames
             latents = stream.complete(frames_all[:1].clone())
             sync()
             return latents
 
         timed = os.environ.get(PHASE_TIMING_ENV) == "1"
+        tracing = trace.enabled() and rank == 0
         phases: dict[str, float] = {}
+        # The spans of the running operation (rank 0, tracing only).
+        op_events: list[dict] = []
 
         def mark(name, since):
             if timed:
                 sync()
                 now = time.monotonic()
                 phases[name] = (now - since) * 1e3
+                if tracing:
+                    op_events.append(trace.span_dict(name[:-3], "neuron", since, now))
                 return now
             return since
+
+        # The first window frame of the next VAE group, for the span names.
+        vae_cursor = [0]
+        # The passes of each tower in the running operation, for the span names.
+        pass_counts: dict[str, int] = {}
+        if timed and tracing:
+            inner_chunk = vae._chunk
+
+            def timed_chunk(pixels, *cache):
+                sync()
+                t0 = time.monotonic()
+                out = inner_chunk(pixels, *cache)
+                sync()
+                n, c = len(pixels), vae_cursor[0]
+                name = f"vae {c}" if n == 1 else f"vae {c}-{c + n - 1}"
+                op_events.append(
+                    trace.span_dict(name, "neuron", t0, time.monotonic(), frames=n)
+                )
+                vae_cursor[0] = c + n
+                return out
+
+            vae._chunk = timed_chunk
+
+            def time_passes(module, prefix: str) -> None:
+                started: list[float] = []
+
+                def pre(_module, _args):
+                    sync()
+                    started.append(time.monotonic())
+
+                def post(_module, _args, _out):
+                    sync()
+                    i = pass_counts.get(prefix, 0)
+                    pass_counts[prefix] = i + 1
+                    op_events.append(
+                        trace.span_dict(
+                            f"{prefix}{i}", "neuron", started.pop(), time.monotonic()
+                        )
+                    )
+
+                module.register_forward_pre_hook(pre)
+                module.register_forward_hook(post)
+
+            # Outside the compiled graphs: compile_regions compiles ``forward``,
+            # and the hooks run in ``Module.__call__`` around it.
+            for m in models.values():
+                time_passes(m.denoiser.encoder, "E")
+                time_passes(m.denoiser.decoder, "D")
+                time_passes(m.action_expert, "A")
 
         held: dict[int, tuple] = {}
 
@@ -426,6 +496,12 @@ def main(rank: int, connection, config: dict, frame_buffer) -> None:
                 raise RuntimeError("finish needs the plan of the same call")
             return finish_plan(plan, request["proprio"], identity)
 
+        def op_span(op, request, started):
+            """Return the spans of the operation that just ran, its own span first."""
+            attrs = {k: request[k] for k in ("depth", "frames", "key") if k in request}
+            own = trace.span_dict(op, "neuron", started, time.monotonic(), **attrs)
+            return [own, *op_events]
+
         while True:
             request = connection.recv()
             op = request.get("op")
@@ -433,6 +509,8 @@ def main(rank: int, connection, config: dict, frame_buffer) -> None:
                 break
             started = time.monotonic()
             value = None
+            op_events.clear()
+            pass_counts.clear()
             if op == "encode":
                 value = encode(request)
             elif op == "sample":
@@ -460,6 +538,7 @@ def main(rank: int, connection, config: dict, frame_buffer) -> None:
                     value=value if rank == 0 else None,
                     seconds=time.monotonic() - started,
                     phases=dict(phases) if op in ("sample", "plan", "finish") else {},
+                    events=op_span(op, request, started) if tracing else [],
                 )
             )
         for key in list(streams):

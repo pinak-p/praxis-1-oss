@@ -11,6 +11,11 @@ The changes for Neuron:
   session. The Neuron policy pads every prompt to one text capacity, so one
   prompt warms all prompt lengths.
 * :func:`serve` binds to ``127.0.0.1`` by default.
+* With ``PRAXIS_TRN_TRACE=1`` (:mod:`praxis.aws_trainium.trace`) the
+  ``server_timing`` block of each answer also holds ``recv_t``, the receive
+  time on the trace clock, and ``events``, the spans recorded since the
+  previous answer: the receive, the queue, the policy call and the reply of
+  each sample, the precompute, the worker calls and their phases.
 
 The rest of this docstring is the praxis one.
 
@@ -77,10 +82,12 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 
+import numpy as np
 import uvicorn
 from fastapi import FastAPI, WebSocket
 
 from praxis import robot_io
+from praxis.aws_trainium import trace
 from praxis.aws_trainium.pipeline import SamplerSettings, TrainiumPipeline
 from praxis.aws_trainium.serve.config import (  # noqa: F401  (re-exported)
     NEURON_DEFAULTS,
@@ -258,10 +265,17 @@ class InferenceServer:
                     )
                 n_calls += 1
                 t_queue = time.monotonic()
-                rows, t_call = await loop.run_in_executor(
+                rows, t_call, t_ret = await loop.run_in_executor(
                     self.executor, _timed, policy.select_action, obs
                 )
                 t_pol = time.monotonic()
+                # The sample of the spans: its index (protocol v2), else the call.
+                index = obs.get(periodic.SAMPLE_INDEX) if v2 else n_calls - 1
+                s = int(index) if isinstance(index, int | np.integer) else None
+                rec = trace.RECORDER
+                rec.add("deserialize", "server", t_recv, t_des, s=s)
+                rec.add("queue", "server", t_queue, t_call, s=s)
+                rec.add("policy", "infer", t_call, t_ret, s=s, predict=rows is not None)
                 response: dict[str, object] = {
                     "result": rows,
                     "effective_prompt": policy.effective_prompt,
@@ -271,6 +285,10 @@ class InferenceServer:
                 response.update(policy.answer_extras(rows))
                 timing.update(policy.timing)
                 timing["send_iso"] = _iso_now()
+                if trace.RECORDER.on:
+                    # The receive time on the trace clock, and the spans so far.
+                    timing["recv_t"] = round(t_recv, 6)
+                    timing["events"] = trace.RECORDER.drain()
                 if policy.return_timing:
                     response["server_timing"] = timing
                 if v2:
@@ -282,6 +300,8 @@ class InferenceServer:
                         "queued_ms": round((t_call - t_queue) * 1e3, 1),
                     }
                 await websocket.send_bytes(serialise(response))
+                # The reply goes with the spans of the next answer.
+                rec.add("reply", "server", t_pol, time.monotonic(), s=s)
                 if rows is not None:
                     junction = {k: v for k, v in timing.items() if k.startswith("rtc_")}
                     logger.info(
@@ -309,10 +329,11 @@ class InferenceServer:
 
 def _timed(
     function: Callable[[dict], list[dict] | None], obs: dict
-) -> tuple[list[dict] | None, float]:
-    """Run ``function(obs)`` on the worker. Return its result and its start time."""
+) -> tuple[list[dict] | None, float, float]:
+    """Run ``function(obs)`` on the worker. Return its result, its start and end times."""
     t_call = time.monotonic()
-    return function(obs), t_call
+    result = function(obs)
+    return result, t_call, time.monotonic()
 
 
 def _error(reason: str, v2: bool) -> dict[str, object]:
@@ -526,6 +547,7 @@ def build_server(cfg: dict) -> InferenceServer:
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="praxis-infer")
     if os.environ.get("PRAXIS_SKIP_WARMUP", "0") != "1":
         warmup(factory, executor)
+    trace.RECORDER.drain()  # the spans of the boot are not for a client
     return InferenceServer({"default": factory}, executor)
 
 

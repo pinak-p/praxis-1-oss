@@ -8,6 +8,8 @@
 #     praxis/aws_trainium/configs/serve_yam_mxfp8.yaml outputs/bench/mxfp8_shared \
 #     --set model.checkpoint=checkpoints/praxis-1-yam-mxfp8
 # CLIENT_ARGS sets the client options (default: --paced --sessions 3 --calls 3 --samples 150).
+# PRAXIS_TRN_TRACE=1 or PRAXIS_TRN_PHASE_TIMING=1 in the environment traces the server;
+# add --trace to CLIENT_ARGS to keep the spans (see timeline.py).
 set -u
 CONFIG=$1
 OUT=$2

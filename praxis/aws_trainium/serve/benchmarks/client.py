@@ -17,6 +17,16 @@ Each answered call prints one JSON line:
   its parts), ``rtc_plan`` (``hit``, ``late``, ``miss``, ``stale`` or
   ``none``) and ``plan_ms`` (the worker time of the plan of a hit).
 
+Every line also holds ``t_send`` and ``t_recv``, the send of the request
+and the receipt of the answer on ``time.monotonic()``, the clock of the
+server's spans on the same host. With ``--trace`` (a server started with
+``PRAXIS_TRN_TRACE=1``), the ``periodic_chunked`` sessions print one line for
+every sample, also the samples that do not predict (``rows`` 0). Each line
+then holds ``t_serialize`` (the start of the request encode), ``recv_t``
+(the server's receive time) and ``events``, the server's spans since its
+previous answer (:mod:`praxis.aws_trainium.trace`).
+:mod:`praxis.aws_trainium.serve.benchmarks.timeline` draws them.
+
 Usage::
 
     python -m praxis.aws_trainium.serve.benchmarks.client --paced --sessions 3 --calls 3 --samples 150
@@ -59,10 +69,11 @@ def chunked(url: str, sessions: int, calls: int, prompt: str) -> None:
                 obs = bimanual.warmup_obs(step)
                 obs["task"] = prompt
                 data = wire.serialise(obs)
-                t0 = time.perf_counter()
+                t0 = time.monotonic()
                 ws.send(data)
                 answer = _recv(ws)
-                dt = (time.perf_counter() - t0) * 1e3
+                t1 = time.monotonic()
+                dt = (t1 - t0) * 1e3
                 if "error" in answer:
                     raise RuntimeError(answer)
                 st = answer.get("server_timing", {})
@@ -76,6 +87,8 @@ def chunked(url: str, sessions: int, calls: int, prompt: str) -> None:
                             round_trip_ms=round(dt, 1),
                             policy_ms=st.get("policy_ms"),
                             request_mb=round(len(data) / 2**20, 2),
+                            t_send=round(t0, 6),
+                            t_recv=round(t1, 6),
                         )
                     ),
                     flush=True,
@@ -83,17 +96,24 @@ def chunked(url: str, sessions: int, calls: int, prompt: str) -> None:
 
 
 def periodic_chunked(
-    url: str, sessions: int, samples: int, prompt: str, *, paced: bool, query: str = ""
+    url: str,
+    sessions: int,
+    samples: int,
+    prompt: str,
+    *,
+    paced: bool,
+    query: str = "",
+    trace: bool = False,
 ) -> None:
     """Run ``sessions`` periodic_chunked sessions of ``samples`` samples each."""
     for s in range(sessions):
         with connect(url + f"?sample_seed={s}{query}", max_size=2**25) as ws:
             sid = _handshake(ws)["session_id"]
             last: tuple[int, float] | None = None
-            start = time.perf_counter()
+            start = time.monotonic()
             for i in range(samples):
                 if paced:
-                    delay = start + i / SAMPLE_FPS - time.perf_counter()
+                    delay = start + i / SAMPLE_FPS - time.monotonic()
                     if delay > 0:
                         time.sleep(delay)
                 stack = bimanual.warmup_obs(i // robot_io.ACTION_CHUNK)
@@ -111,31 +131,40 @@ def periodic_chunked(
                         ],
                     }
                 )
-                t0 = time.perf_counter()
-                ws.send(wire.serialise({"session_id": sid, "observation": obs}))
+                t_ser = time.monotonic()
+                data = wire.serialise({"session_id": sid, "observation": obs})
+                t0 = time.monotonic()
+                ws.send(data)
                 answer = _recv(ws)
-                dt = (time.perf_counter() - t0) * 1e3
+                t1 = time.monotonic()
+                dt = (t1 - t0) * 1e3
                 if answer.get("status") == "error":
                     raise RuntimeError(answer)
-                if answer["result"] is None:
+                predicted = answer["result"] is not None
+                if not predicted and not trace:
                     continue
-                last = (i, dt / 1e3)
+                if predicted:
+                    last = (i, dt / 1e3)
                 st = answer.get("server_timing", {})
-                print(
-                    json.dumps(
-                        dict(
-                            schedule="periodic_chunked" + query,
-                            session=s,
-                            sample=i,
-                            rows=len(answer["result"]),
-                            round_trip_ms=round(dt, 1),
-                            timing=answer.get("timing"),
-                            rtc_plan=st.get("rtc_plan"),
-                            plan_ms=st.get("rtc_plan_gpu_ms"),
-                        )
-                    ),
-                    flush=True,
+                line = dict(
+                    schedule="periodic_chunked" + query,
+                    session=s,
+                    sample=i,
+                    rows=len(answer["result"]) if predicted else 0,
+                    round_trip_ms=round(dt, 1),
+                    timing=answer.get("timing"),
+                    rtc_plan=st.get("rtc_plan"),
+                    plan_ms=st.get("rtc_plan_gpu_ms"),
+                    t_send=round(t0, 6),
+                    t_recv=round(t1, 6),
                 )
+                if trace:
+                    line.update(
+                        t_serialize=round(t_ser, 6),
+                        recv_t=st.get("recv_t"),
+                        events=st.get("events", []),
+                    )
+                print(json.dumps(line), flush=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -152,12 +181,22 @@ def main(argv: list[str] | None = None) -> int:
         "--paced", action="store_true", help="send the samples on the 15 Hz grid"
     )
     ap.add_argument("--skip-chunked", action="store_true")
+    ap.add_argument(
+        "--trace",
+        action="store_true",
+        help="print every periodic sample with the server's spans (PRAXIS_TRN_TRACE=1)",
+    )
     ap.add_argument("--prompt", default=PROMPT)
     args = ap.parse_args(argv)
     if not args.skip_chunked:
         chunked(args.url, args.sessions, args.calls, args.prompt)
     periodic_chunked(
-        args.url, args.sessions, args.samples, args.prompt, paced=args.paced
+        args.url,
+        args.sessions,
+        args.samples,
+        args.prompt,
+        paced=args.paced,
+        trace=args.trace,
     )
     return 0
 

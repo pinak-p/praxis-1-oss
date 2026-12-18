@@ -16,6 +16,7 @@ key=value` overrides, as `python -m praxis.aws_trainium.serve` does. The
 | `client.py` | Drives a running server like a robot client and prints one JSON line per call |
 | `run_server.sh` | Starts the server, waits until it listens, runs `client.py`, stops the server |
 | `pipeline_calls.py` | Times the calls of `TrainiumPipeline` without the server |
+| `timeline.py` | Draws the timeline of one prediction from a traced `client.jsonl` |
 
 The scripts live under `serve/` because the client imports the server
 packages (`praxis.serve`, `websockets`): `tests/serve/test_serve_isolation.py`
@@ -57,6 +58,35 @@ The fields of `client.jsonl`:
 The periodic latency of a warm session is the `served_ms` of its `hit`
 predictions. The first two predictions of each session are cold starts
 (`none`): the first at depth 0, the second at depth 1 without a plan.
+
+## Timeline of a prediction
+
+```bash
+PRAXIS_TRN_PHASE_TIMING=1 CLIENT_ARGS="--paced --skip-chunked --trace --sessions 2 --samples 150" \
+  bash praxis/aws_trainium/serve/benchmarks/run_server.sh \
+    praxis/aws_trainium/configs/serve_yam_mxfp8.yaml outputs/bench/trace
+uv run --with matplotlib python -m praxis.aws_trainium.serve.benchmarks.timeline \
+    outputs/bench/trace/client.jsonl --out outputs/bench/trace/timeline.png
+```
+
+- `PRAXIS_TRN_TRACE=1` makes the server record timestamped spans
+  (`praxis/aws_trainium/trace.py`): the receive, queue and reply of each
+  sample, the precompute (canvas, anchor encode, window rows, plan), the
+  policy call (`restack`, `prepare`, `sample`, `decode`), each worker call
+  and the operation of the rank 0 worker. The spans do not change the run.
+- `PRAXIS_TRN_PHASE_TIMING=1` also records the phases inside the worker
+  operations: each VAE group (`vae 0`, `vae 1-4`, ...), `E0`, `D0`, `E1`,
+  `expert_kv`, `A0`, `A1`. Each phase ends with a device synchronization,
+  so the run is a little slower. Read the critical path from a
+  `PRAXIS_TRN_TRACE=1` run, the phases from this one.
+- `client.py --trace` prints one line per sample, also for the samples that
+  do not predict, with the spans that the server sent since its previous
+  answer. All the times are `time.monotonic()` of the host.
+- `timeline.py` draws the second `hit` of the last session (`--session`,
+  `--sample` pick another): the execution of the previous chunk, the stall
+  (the client round trip of the prediction) and the lanes of the client,
+  the server, the inference thread and the worker. The vertical lines are
+  the 15 Hz samples of the client.
 
 ## Pipeline calls without the server
 
