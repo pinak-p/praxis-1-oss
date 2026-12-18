@@ -25,6 +25,18 @@ Operations, sent to all 8 workers of a group over their pipes. ``sample``,
   steps of the kept plan with the late proprio; rank 0 answers the actions.
   ``drop``: discard the kept plan. A ``sample`` or a new ``plan`` at the same
   depth discards it too.
+- ``stream_ingest``, ``stream_complete``, ``stream_drop``: the streamed
+  encode of a window of ``total`` rows (1, 21, 45 or 69), one stream per
+  ``key``. ``stream_ingest`` adds the first ``frames`` rows of the shared
+  frame buffer to the stream of ``key`` (made on its first rows) and encodes
+  the causal groups that are complete: the first row alone, then groups of 4
+  (``PolicyVAEStream.ingest``). ``stream_complete`` adds the last row (row 0
+  of the buffer), encodes the last group and ends the stream; rank 0 answers
+  the latents of ``encode`` on the whole window, with the same bits: the
+  same groups run in the same order. ``stream_drop`` ends a stream. A worker
+  keeps at most ``MAX_STREAMS`` streams and ends the oldest past that. An
+  ingest into an ended stream answers False, and a complete answers None,
+  so a lost stream costs the caller a fallback encode, not the worker.
 - ``stop``: shut the runtime down.
 """
 
@@ -39,6 +51,10 @@ from pathlib import Path
 
 FRAME_SHAPE = (3, 256, 1248)
 MAX_FRAMES = 69
+#: The window rows of a VAE encode (``encode``, ``stream_*``).
+WINDOW_FRAMES = (1, 21, 45, 69)
+#: The live streamed encodes that a worker keeps (one per session window).
+MAX_STREAMS = 4
 #: Set to 1 to synchronize after each sampler phase and report its time
 #: (``phases`` of a ``sample`` answer). The synchronizations cost a little time.
 PHASE_TIMING_ENV = "PRAXIS_TRN_PHASE_TIMING"
@@ -263,6 +279,56 @@ def main(rank: int, connection, config: dict, frame_buffer) -> None:
             sync()
             return latents
 
+        streams: dict[int, PolicyVAEStream] = {}
+
+        def end_stream(key: int) -> None:
+            stream = streams.pop(key, None)
+            if stream is not None:
+                stream.close()
+
+        @torch.inference_mode()
+        def stream_ingest(request) -> bool:
+            """Add rows to the stream of ``key``; False if the stream has ended."""
+            key, total = int(request["key"]), int(request["total"])
+            count = int(request["frames"])
+            if request.get("first"):
+                end_stream(key)
+                while len(streams) >= MAX_STREAMS:
+                    end_stream(next(iter(streams)))
+                if total not in WINDOW_FRAMES[1:]:
+                    return False
+                streams[key] = PolicyVAEStream(vae, uploader, total_frames=total)
+            stream = streams.get(key)
+            if (
+                stream is None
+                or stream.total_frames != total
+                or count < 1
+                or stream.received_frames + count >= total
+            ):
+                end_stream(key)
+                return False
+            stream.ingest(frames_all[:count].clone())
+            return True
+
+        @torch.inference_mode()
+        def stream_complete(request):
+            """Add the last row and return the window latents; None if the stream has ended."""
+            key, total = int(request["key"]), int(request["total"])
+            stream = streams.pop(key, None)
+            if stream is None and total == 1:
+                stream = PolicyVAEStream(vae, uploader, total_frames=1)
+            if (
+                stream is None
+                or stream.total_frames != total
+                or stream.received_frames != total - 1
+            ):
+                if stream is not None:
+                    stream.close()
+                return None
+            latents = stream.complete(frames_all[:1].clone())
+            sync()
+            return latents
+
         timed = os.environ.get(PHASE_TIMING_ENV) == "1"
         phases: dict[str, float] = {}
 
@@ -376,6 +442,12 @@ def main(rank: int, connection, config: dict, frame_buffer) -> None:
                 value = finish_op(request)
             elif op == "drop":
                 drop_held(depth_of(request))
+            elif op == "stream_ingest":
+                value = stream_ingest(request)
+            elif op == "stream_complete":
+                value = stream_complete(request)
+            elif op == "stream_drop":
+                end_stream(int(request["key"]))
             else:
                 raise ValueError(f"Unknown worker operation {op!r}")
             connection.send(
@@ -388,6 +460,8 @@ def main(rank: int, connection, config: dict, frame_buffer) -> None:
                     phases=dict(phases) if op in ("sample", "plan", "finish") else {},
                 )
             )
+        for key in list(streams):
+            end_stream(key)
         shutdown_parallel_runtime()
         connection.send(dict(kind="stopped", rank=rank))
     except BaseException:

@@ -144,7 +144,7 @@ kernel of each row. The NKI kernels of this package are in
 | Action projections | Project the taps at each step | `action_projection_cache`: the tap projections of the history prefix are kept across the Euler steps; `model/neuron/action_cache.py`. |
 | Timestep embedding | Compute the timestep expression on the device | Exact tables of the fixed time grid, installed after the checkpoint load; `model/neuron/exact_timestep_tables.py`. |
 | Sampler order | Trunk and expert interleaved per step | The prepared sampler: the trunk of both Euler steps, then the expert cross K/V, then the two expert steps with the late proprio; `model/chunk_policy/prepared_sampler.py`. |
-| Precompute of periodic sessions | Run the whole call after the prediction sample | `session.precompute: on`: when the last window row arrives, one row before the prediction, the workers encode the window and run the trunk and the cross K/V (`plan`). The prediction runs only the expert steps (`finish`) if its inputs match the plan; `serve/precompute.py`, `worker.py`. |
+| Precompute of periodic sessions | Run the whole call after the prediction sample | `session.precompute: on`: each window row goes to the workers when its sample arrives, and they encode each causal group of the VAE as soon as its rows are in (the first row alone, then 4 rows; `stream_ingest`). When the last window row arrives, one row before the prediction, the workers encode the last group (`stream_complete`) and run the trunk and the cross K/V (`plan`). The prediction runs only the expert steps (`finish`) if its inputs match the plan; `serve/precompute.py`, `worker.py`. |
 
 ### Default VAE, text and host optimizations
 
@@ -311,9 +311,6 @@ on one Neuron core against the FP32 masked attention.
 
 ## Future work
 
-- A streamed VAE encode of the window, so the window rows are encoded as
-  their samples arrive. Today the precompute encodes the whole window when
-  its last row is in.
 - Context depths 2 and 3 (`max_context_chunks` up to 3), with padded text
   and the prepared sampler.
 - Text guidance (`cfg_scale`, `cfg_video_scale` above 1.0) and other time

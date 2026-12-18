@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
+import torch
 
 pytest.importorskip("scipy")  # praxis.serve.rtc
 pytest.importorskip("fastapi")
@@ -233,25 +234,50 @@ PROMPT = "pick up the pen"
 
 
 class _Engine(FakeEngine):
-    """The stand-in engine; it records the sample of each encode and the plan held at each sample."""
+    """The stand-in engine; it records the sample of each encode and stream
+    operation, and the plan held at each sample."""
 
     def __init__(self) -> None:
         super().__init__()
         self.sample_index = -1
         self.encoded_at: list[tuple[int, int]] = []
+        self.streamed_at: list[tuple[int, str, int, int]] = []
         self.held_at_sample: list[bool] = []
 
     def encode(self, frames):
         self.encoded_at.append((self.sample_index, int(frames.shape[0])))
         return super().encode(frames)
 
+    def stream_ingest(self, key, total, frames, *, first):
+        self.streamed_at.append(
+            (self.sample_index, "ingest", key, int(frames.shape[0]))
+        )
+        return super().stream_ingest(key, total, frames, first=first)
+
+    def stream_complete(self, key, total, frame):
+        self.streamed_at.append(
+            (self.sample_index, "complete", key, int(frame.shape[0]))
+        )
+        return super().stream_complete(key, total, frame)
+
     def sample(self, depth: int, **request):
         self.held_at_sample.append(bool(self.held))
         return super().sample(depth, **request)
 
 
-def _factory(tmp_path) -> tuple[PolicyFactory, _Engine]:
-    engine = _Engine()
+class _LossyEngine(_Engine):
+    """An engine whose workers end every stream at its 5th row, as an evicted stream."""
+
+    def stream_ingest(self, key, total, frames, *, first):
+        if len(self.streams.get(key, [])) == 4 and not first:
+            self.streams.pop(key)
+        return super().stream_ingest(key, total, frames, first=first)
+
+
+def _factory(
+    tmp_path, engine_cls: type[_Engine] = _Engine
+) -> tuple[PolicyFactory, _Engine]:
+    engine = engine_cls()
     tmp_path.mkdir(parents=True, exist_ok=True)
     pipe = TrainiumPipeline(
         yam_checkpoint(tmp_path),
@@ -263,11 +289,11 @@ def _factory(tmp_path) -> tuple[PolicyFactory, _Engine]:
     return PolicyFactory(pipe, dict(SESSION), "/ckpt/praxis-1-yam"), engine
 
 
-def _pair(tmp_path, **query: object):
+def _pair(tmp_path, engine_cls: type[_Engine] = _Engine, **query: object):
     """A session without and one with the precompute, on two factories."""
     base = {"sample_seed": 0, **query}
     fa, ea = _factory(tmp_path / "a")
-    fb, eb = _factory(tmp_path / "b")
+    fb, eb = _factory(tmp_path / "b", engine_cls)
     return fa({**base, "precompute": "off"}), fb({**base, "precompute": "on"}), ea, eb
 
 
@@ -369,16 +395,69 @@ def test_the_precompute_serves_the_same_rows(tmp_path) -> None:
     assert not b.session.has_plan
 
 
-def test_the_window_is_encoded_on_the_samples_before_the_prediction(tmp_path) -> None:
-    """The window goes to the workers in one encode on the sample of its last
-    row, one row before the prediction; the prediction encodes one frame."""
+def test_the_window_is_streamed_on_the_samples_before_the_prediction(tmp_path) -> None:
+    """Each window row goes to the workers on its own sample, before the
+    prediction. The last row completes the window one row before the
+    prediction, with no encode of the whole window; the prediction encodes
+    one frame."""
     _a, b, _ea, eb = _pair(tmp_path)
     _got, at, plans = _drive(b, 16.0, engine=eb)
     warm = [n for n, p in zip(at, plans, strict=True) if p == "hit"]
     assert warm
     for n in warm:
-        assert [t for m, t in eb.encoded_at if m == n - 1 and t > 1], n
+        (key,) = [
+            k for m, op, k, _ in eb.streamed_at if op == "complete" and m == n - 1
+        ]
+        ingests = [
+            (m, rows)
+            for m, op, k, rows in eb.streamed_at
+            if op == "ingest" and k == key
+        ]
+        samples = [m for m, _ in ingests]
+        assert len(ingests) == 20 and {rows for _, rows in ingests} == {1}, n
+        assert samples == sorted(set(samples)) and samples[-1] < n - 1, n
+        assert not [t for m, t in eb.encoded_at if m == n - 1 and t > 1], n
         assert [t for m, t in eb.encoded_at if m == n] == [1]
+    assert not eb.streams
+
+
+def test_a_lost_stream_encodes_the_window_at_once(tmp_path) -> None:
+    """When the workers no longer hold a stream, the last row encodes the
+    kept rows of the whole window in one call. The plans still hit, and the
+    rows keep their bits."""
+    a, b, _ea, eb = _pair(tmp_path, _LossyEngine)
+    want, at_a, _ = _drive(a, 16.0)
+    got, at_b, plans = _drive(b, 16.0, engine=eb)
+    assert at_a == at_b
+    _same_rows(want, got)
+    assert plans == ["none", "none", *["hit"] * (len(DELAYS) - 2)]
+    for n in at_b[2:]:
+        assert [t for m, t in eb.encoded_at if m == n - 1 and t > 1] == [21], n
+
+
+def test_the_streamed_encode_keeps_the_bits_of_the_encode(tmp_path) -> None:
+    """The latent of a streamed window equals the encode of the whole clip.
+    Closing an unfinished stream ends it in the workers."""
+    engine = FakeEngine()
+    vae = TrainiumPipeline(
+        yam_checkpoint(tmp_path),
+        None,
+        engine,
+        sampler=SamplerSettings(),
+        text=FakeText(),
+    ).vae
+    clip = torch.rand(1, 3, 21, 256, 1248) * 255
+    stream = vae.stream(21)
+    for k in range(21):
+        assert not stream.done
+        stream.add(clip[:, :, k : k + 1])
+    assert stream.done
+    assert torch.equal(stream.latent(), vae.encode(clip))
+    assert vae.stream(1) is None
+    unfinished = vae.stream(21)
+    unfinished.add(clip[:, :, :1])
+    unfinished.close()
+    assert not engine.streams and engine.stream_ops[-1][0] == "drop"
 
 
 def test_a_prompt_change_at_the_prediction_misses_and_falls_back(tmp_path) -> None:

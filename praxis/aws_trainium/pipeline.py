@@ -179,6 +179,88 @@ class NeuronVAE:
         """Encode a canvas clip ``(1, 3, T, 256, 1248)``; return ``(1, 192, T', 8, 39)`` BF16."""
         return self.engine.encode(canvas_frames(clip.detach().cpu()))
 
+    def stream(self, n_frames: int) -> NeuronStreamEncode | None:
+        """Return a streamed encode of a window of ``n_frames`` rows, or None.
+
+        None when the engine has no streamed encode, or for a window that is
+        not 21, 45 or 69 rows: the caller then encodes the whole window.
+        """
+        if not hasattr(self.engine, "stream_ingest") or n_frames not in (21, 45, 69):
+            return None
+        return NeuronStreamEncode(self.engine, n_frames)
+
+
+class NeuronStreamEncode:
+    """:meth:`NeuronVAE.encode` of a window whose rows arrive one at a time.
+
+    The Neuron counterpart of :class:`praxis.vae.StreamEncode`, with its
+    interface (``add``, ``done``, ``latent``). Each row goes to the workers
+    as it is added (:meth:`NeuronEngine.stream_ingest`), and they encode each
+    causal group as soon as its rows are in: the first row alone, then 4
+    rows. The last row is kept until :meth:`latent`, which encodes the last
+    group (:meth:`NeuronEngine.stream_complete`). The worker runs the groups
+    of the encode of the whole window in the same order, so the latent has
+    its bits.
+
+    When the workers no longer hold the stream (a worker keeps a few streams
+    and ends the oldest), :meth:`latent` encodes the kept rows of the whole
+    window with :meth:`NeuronEngine.encode`: the latent is the same, only
+    later.
+    """
+
+    def __init__(self, engine, n_frames: int) -> None:
+        self.engine = engine
+        self.n = int(n_frames)
+        self.key = engine.stream_key()
+        self.rows: list[Tensor] = []
+        self.lost = False
+        self.closed = False
+
+    @property
+    def done(self) -> bool:
+        return len(self.rows) == self.n
+
+    def add(self, frame: Tensor) -> None:
+        """Add the next row, a canvas clip ``(1, 3, 1, 256, 1248)``."""
+        if self.closed or self.done:
+            raise RuntimeError("the window of this stream is complete")
+        row = canvas_frames(frame.detach().cpu())
+        if row.shape[0] != 1:
+            raise ValueError(f"add takes one row, not {row.shape[0]}")
+        self.rows.append(row)
+        if len(self.rows) < self.n and not self.lost:
+            first = len(self.rows) == 1
+            if not self.engine.stream_ingest(self.key, self.n, row, first=first):
+                self.lost = True
+
+    def latent(self) -> Tensor:
+        """Return the latent of the window, ``(1, 192, T', 8, 39)`` BF16."""
+        if not self.done:
+            raise RuntimeError(f"the window has {len(self.rows)} of {self.n} rows")
+        self.closed = True
+        if not self.lost:
+            latent = self.engine.stream_complete(self.key, self.n, self.rows[-1])
+            if latent is not None:
+                return latent
+            self.lost = True
+        logger.warning(
+            "streamed encode %d lost: the window is encoded at once", self.key
+        )
+        return self.engine.encode(torch.cat(self.rows, dim=0))
+
+    def close(self) -> None:
+        """End the stream in the workers, if it is still open."""
+        if self.closed:
+            return
+        self.closed = True
+        if self.rows and not self.lost:
+            try:
+                self.engine.stream_drop(self.key, self.n)
+            except Exception:
+                logger.warning(
+                    "streamed encode %d: drop failed", self.key, exc_info=True
+                )
+
 
 class NeuronPolicy:
     """The backbone and the action expert on Neuron (:class:`praxis.model.PraxisPolicy` calls)."""

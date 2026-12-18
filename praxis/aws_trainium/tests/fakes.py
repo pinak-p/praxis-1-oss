@@ -32,6 +32,43 @@ class FakeEngine:
         self.plans: list[dict] = []
         self.finishes = 0
         self.drops = 0
+        # The streamed encodes: the rows of each live stream, and each
+        # operation as (op, key, rows).
+        self.streams: dict[int, list[torch.Tensor]] = {}
+        self.stream_ops: list[tuple[str, int, int]] = []
+        self._keys = 0
+
+    def stream_key(self) -> int:
+        self._keys += 1
+        return self._keys
+
+    def stream_ingest(
+        self, key: int, total: int, frames: torch.Tensor, *, first: bool
+    ) -> bool:
+        assert frames.dtype == torch.uint8 and tuple(frames.shape[1:]) == (3, 256, 1248)
+        self.stream_ops.append(("ingest", key, int(frames.shape[0])))
+        if first:
+            self.streams[key] = []
+        rows = self.streams.get(key)
+        if rows is None:
+            return False
+        rows.append(frames.clone())
+        assert sum(len(r) for r in rows) < total
+        return True
+
+    def stream_complete(
+        self, key: int, total: int, frame: torch.Tensor
+    ) -> torch.Tensor | None:
+        self.stream_ops.append(("complete", key, int(frame.shape[0])))
+        rows = self.streams.pop(key, [] if total == 1 else None)
+        if rows is None or sum(len(r) for r in rows) != total - 1:
+            return None
+        # One encode of the whole window: the bits of the workers' stream.
+        return FakeEngine.encode(self, torch.cat([*rows, frame], dim=0))
+
+    def stream_drop(self, key: int, total: int) -> None:
+        self.stream_ops.append(("drop", key, 0))
+        self.streams.pop(key, None)
 
     def encode(self, frames: torch.Tensor) -> torch.Tensor:
         assert frames.dtype == torch.uint8 and tuple(frames.shape[1:]) == (3, 256, 1248)

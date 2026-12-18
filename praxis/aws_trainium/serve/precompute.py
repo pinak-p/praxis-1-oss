@@ -2,9 +2,13 @@
 
 The changes for Neuron:
 
-* The window encode is buffered: the canvas of each window row is built when
-  its sample arrives, and the whole window is encoded on Neuron (one call)
-  when its last row is in. The Neuron VAE has no streamed encode here.
+* The window encode is streamed on the workers
+  (:class:`praxis.aws_trainium.pipeline.NeuronStreamEncode`): each window
+  row goes to the workers when its sample arrives, and they encode each
+  causal group as soon as its rows are in, the first row alone, then 4 rows.
+  The last row encodes the last group. An engine without the streamed
+  encode buffers the rows and encodes the window in one call when its last
+  row is in (``_BufferedEncode``).
 * The plan (:meth:`praxis.aws_trainium.pipeline.Session.plan`) starts the trunk
   on the Neuron workers and returns at once. The workers run it while the
   server takes the next sample; the prediction waits only for the rest of
@@ -66,7 +70,7 @@ from collections.abc import Callable
 import torch
 from torch import Tensor
 
-from praxis.aws_trainium.pipeline import Session
+from praxis.aws_trainium.pipeline import NeuronStreamEncode, Session
 from praxis.serve.periodic import SampleHistory
 
 logger = logging.getLogger(__name__)
@@ -89,6 +93,9 @@ class _BufferedEncode:
 
     def latent(self) -> Tensor:
         return self.encode(torch.cat(self.frames, dim=2))
+
+    def close(self) -> None:
+        self.frames = []
 
 
 def prompt_of(obs: dict, current: str) -> str:
@@ -138,7 +145,7 @@ class NextWindow:
         self._depth = 0
         self._next_row = 0
         self._frames: list[Tensor] = []
-        self._encode: _BufferedEncode | None = None
+        self._encode: NeuronStreamEncode | _BufferedEncode | None = None
         self._anchor: Tensor | None = None
         self._events = None
 
@@ -150,6 +157,8 @@ class NextWindow:
         self._depth = 0
         self._next_row = 0
         self._frames = []
+        if self._encode is not None:
+            self._encode.close()
         self._encode = None
         self._anchor = None
         self._events = None
@@ -244,7 +253,9 @@ class NextWindow:
         n = stream.window_raws(self._depth)
         self._next_row = n
         assert self.session.memo is not None
-        self._encode = _BufferedEncode(self.session.memo.encode, n)
+        self._encode = self.session.pipe.vae.stream(n) or _BufferedEncode(
+            self.session.memo.encode, n
+        )
 
     def _advance(self, obs: dict, when: str) -> None:
         """Encode the window rows that are in; plan when the last one is."""

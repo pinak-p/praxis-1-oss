@@ -19,6 +19,7 @@ pipes, and gets latents and actions back from rank 0.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import multiprocessing as mp
 import threading
@@ -184,6 +185,22 @@ class WorkerGroup:
             self._frames_view[:count].copy_(frames)
             return self.call("encode", frames=count)
 
+    def stream(
+        self, op: str, frames: Tensor | None = None, **payload
+    ) -> tuple[object, float]:
+        """Run one ``stream_*`` operation, with ``frames`` in the shared buffer.
+
+        As :meth:`encode`, the call waits for the answer: the workers copy the
+        rows out of the buffer before they answer, and no operation that runs
+        without a wait (``plan``) reads the buffer.
+        """
+        with self._lock:
+            count = 0
+            if frames is not None:
+                count = int(frames.shape[0])
+                self._frames_view[:count].copy_(frames)
+            return self.call(op, frames=count, **payload)
+
     def close(self) -> None:
         try:
             if not self.failed:
@@ -275,6 +292,7 @@ class NeuronEngine:
             time.monotonic() - t0,
         )
         self.timings: dict[str, float] = {}
+        self._stream_keys = itertools.count(1)
 
     @property
     def depths(self) -> tuple[int, ...]:
@@ -287,14 +305,61 @@ class NeuronEngine:
                 groups.append(group)
         return groups
 
+    def _encode_group(self, t: int) -> WorkerGroup:
+        """Return the group that encodes a window of ``t`` rows: the group of its depth."""
+        depth = 0 if t == 1 else (t - 21) // 24 + 1
+        return self.groups.get(depth) or self.groups[max(self.groups)]
+
     def encode(self, frames: Tensor) -> Tensor:
         """Encode a uint8 canvas ``(T, 3, 256, 1248)`` with T in 1, 21, 45, 69."""
-        t = int(frames.shape[0])
-        depth = 0 if t == 1 else (t - 21) // 24 + 1
-        group = self.groups.get(depth) or self.groups[max(self.groups)]
-        latents, seconds = group.encode(frames)
+        latents, seconds = self._encode_group(int(frames.shape[0])).encode(frames)
         self.timings["encode_ms"] = seconds * 1e3
         return latents
+
+    def stream_key(self) -> int:
+        """Return a new key for a streamed encode (:meth:`stream_ingest`)."""
+        return next(self._stream_keys)
+
+    def stream_ingest(
+        self, key: int, total: int, frames: Tensor, *, first: bool
+    ) -> bool:
+        """Add the rows ``frames`` uint8 ``(n, 3, 256, 1248)`` to the streamed encode ``key``.
+
+        ``total`` is the rows of the window (21, 45 or 69), ``first`` starts the
+        stream. The workers encode each causal group as soon as its rows are in:
+        the first row alone, then 4 rows. The last row of the window goes to
+        :meth:`stream_complete`. Returns False when the workers no longer hold
+        the stream (it was ended or replaced): the caller encodes the window
+        with :meth:`encode`.
+        """
+        if total not in worker_module.WINDOW_FRAMES[1:]:
+            raise ValueError(f"A streamed window has 21, 45 or 69 rows, not {total}")
+        value, seconds = self._encode_group(total).stream(
+            "stream_ingest", frames, key=int(key), total=int(total), first=bool(first)
+        )
+        self.timings["stream_ingest_ms"] = seconds * 1e3
+        return bool(value)
+
+    def stream_complete(self, key: int, total: int, frame: Tensor) -> Tensor | None:
+        """Add the last row ``frame`` ``(1, 3, 256, 1248)`` and return the window latents.
+
+        The latents have the bits of :meth:`encode` on the whole window. A
+        window of 1 row needs no :meth:`stream_ingest`. Returns None when the
+        workers no longer hold the stream, or when it lacks rows.
+        """
+        if total not in worker_module.WINDOW_FRAMES:
+            raise ValueError(f"A VAE window has 1, 21, 45 or 69 rows, not {total}")
+        value, seconds = self._encode_group(total).stream(
+            "stream_complete", frame, key=int(key), total=int(total)
+        )
+        self.timings["stream_complete_ms"] = seconds * 1e3
+        return value
+
+    def stream_drop(self, key: int, total: int) -> None:
+        """End the streamed encode ``key`` of a window of ``total`` rows."""
+        if total not in worker_module.WINDOW_FRAMES:
+            return
+        self._encode_group(total).stream("stream_drop", key=int(key), total=int(total))
 
     def sample(self, depth: int, **request) -> Tensor:
         """Run one call at ``depth``; return the normalized actions ``(1, 6, 80)``."""
