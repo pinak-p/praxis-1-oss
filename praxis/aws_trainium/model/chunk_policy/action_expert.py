@@ -446,6 +446,14 @@ class ChunkPolicyActionExpert(nn.Module):
                 or cache.head_key != self.head_key or cache.layers != self._kv_layers):
             raise RuntimeError('Cannot rebind layout, text mask, head or layers of owned K/V')
 
+    def new_request_cache(self):
+        """The cache of one request: the split cache, or the projection cache of the velocity
+        graph when contract feature action_split_attention is False."""
+        from praxis.aws_trainium.model import contract
+        if contract.ENABLED_FEATURES.get('action_split_attention', True):
+            return self.new_split_cache()
+        return self.new_projection_cache()
+
     def new_projection_cache(self):
         layout = self._layout
         if layout is None:

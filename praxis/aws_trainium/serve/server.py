@@ -84,6 +84,7 @@ from praxis import robot_io
 from praxis.aws_trainium.pipeline import SamplerSettings, TrainiumPipeline
 from praxis.aws_trainium.serve.config import (  # noqa: F401  (re-exported)
     NEURON_DEFAULTS,
+    feature_overrides,
     load_config,
     neuron_settings,
 )
@@ -379,6 +380,7 @@ def build_factory(cfg: dict) -> PolicyFactory:
         depths=depths,
         core_offsets=tuple(int(c) for c in n["core_offsets"]),
         layout=str(n["layout"]),
+        features=feature_overrides(n),
     )
     try:
         pipe = TrainiumPipeline(

@@ -110,7 +110,16 @@ def compile_regions(model, *, backend='neuron', padded_text=False, native_text_k
     if padded_text:
         from .text_padding import install_text_padding
         install_text_padding(model, native_key_pack=native_text_key_pack)
-    if contract.ENABLED_FEATURES['action_expert_layer_parallel']:
+    split = contract.ENABLED_FEATURES['action_split_attention']
+    layer_parallel = contract.ENABLED_FEATURES['action_expert_layer_parallel']
+    if type(split) is not bool or type(layer_parallel) is not bool:
+        raise ValueError('action_split_attention and action_expert_layer_parallel must be bool')
+    if not split:
+        # The masked velocity graph with the projection cache: no layer-parallel K/V.
+        if layer_parallel:
+            raise ValueError('action_expert_layer_parallel needs action_split_attention')
+        return original_compile_regions(model, backend=backend, action_velocity=True)
+    if layer_parallel:
         model.action_expert.enable_layer_parallel_kv(
             contract.ENABLED_FEATURES['action_expert_layer_parallel_degree'])
     return (original_compile_regions(model, backend=backend, action_velocity=False)

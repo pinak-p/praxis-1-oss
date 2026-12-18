@@ -111,8 +111,9 @@ checked on trn3 for the calls of two sessions at depths 0, 1, 1).
 
 The feature flags of the Neuron path are
 `ENABLED_FEATURES` of `model/contract.py`; `worker.configure_features`
-sets the flags of the served path before the model modules import. These
-flags describe the fixed implementation; they are not server settings.
+sets the flags of the served path before the model modules import. The
+`neuron` block of the serve config turns the main ones on or off (see
+[Optimization switches](#optimization-switches)); the others are fixed.
 The tables give the baseline behavior and what the served path does instead.
 
 The Neuron kernels are written in
@@ -284,6 +285,37 @@ the host; it has not been tested on Trainium. A prompt longer than
 | `neuron.layout` | `shared` | `shared`: one worker group for every depth (2 chips). `per_depth`: one group per depth (4 chips). |
 | `neuron.tp_degree` | 8 | The tensor- and expert-parallel degree, so the cores of a worker group: 8 on trn3, 4 on one trn2.3xlarge (4 LNC2 cores, BF16 checkpoint). The entry point sets it before the model modules import. |
 | `neuron.core_offsets` | `[0, tp_degree]` | The first LNC2 core of each worker group: `shared` uses the first, `per_depth` one per depth. |
+
+### Optimization switches
+
+The `neuron` block also turns each optimization of the Neuron path on or off,
+to measure its contribution (`--set neuron.decoder_cp=off`). The defaults are
+the served path. The nkilib `conv3d` of the 20 VAE encoder convolutions has no
+switch: without it the VAE window graph does not compile (neuronx-cc
+`NCC_ITIN902`) or does not load (DMA descriptor limit). `serve/config.py` `FEATURE_SWITCHES` maps each switch to its
+`contract.ENABLED_FEATURES` key; `worker.configure_features` sets them before
+the model modules import. Each switch can change the output bits.
+
+| Switch | Default | On | Off |
+|---|---|---|---|
+| `qkv_kernel` | `on` | nkilib fused QKV in the encoder and the decoder | three linear layers |
+| `moe_kernel` | `nkilib_i` | `nkilib_i` (shard_on_I), `nkilib_b` (shard_on_block) or `runway` (`kernels/sparse_moe_ep_accumulate_nki.py`): the BF16 routed experts | |
+| `moe_local_routing` | `on` | one-compare local routes (`moe_mx_layout.local_routes`) | global route scatter, then a gather of the owned experts |
+| `decoder_cp` | `on` | decoder CP8, with its modulation and reduce-scatter MoE exit | TP8 decoder, all-reduce exits |
+| `encoder_sp` | `on` | encoder sequence parallelism (`encoder_sp.py`) | TP8 encoder, all-reduce exits |
+| `encoder_gated_oproj_kernel` | `off` | NKI gated attention output + o-proj in the encoder (`kernels/gated_oproj_kernel.py`) | |
+| `encoder_rope_norm_kernel` | `off` | NKI RoPE + QK-norm in the encoder (`kernels/rope_norm_kernel.py`) | |
+| `action_split_attention` | `on` | split-attention action expert (`new_split_cache`) | masked velocity graph with the projection cache |
+| `action_layer_parallel_kv` | `on` | each rank produces the cross K/V of its cross layers, then one all-gather | every rank produces every layer |
+| `action_kv_prefill` | `on` | the plan prefills the expert's cross K/V (`warm_actions`) | `finish` produces them after the late proprio |
+
+`neuron_settings` refuses the combinations that no code path runs:
+`decoder_cp` needs `qkv_kernel` and `moe_kernel: nkilib_i`; `encoder_sp` and
+`moe_local_routing` need `nkilib_i`; the two encoder kernels need
+`encoder_sp` (and `encoder_rope_norm_kernel` needs `qkv_kernel`);
+`action_layer_parallel_kv` and `action_kv_prefill` need
+`action_split_attention`. The MXFP8 experts use their own kernels
+(`moe_mx_kernel`) and always the local routes.
 
 ## Operation notes
 

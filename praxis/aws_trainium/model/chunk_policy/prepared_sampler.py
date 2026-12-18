@@ -182,6 +182,8 @@ def warm_actions(plan):
             plan.close()
             raise ValueError('Prepared request identity/layout mismatch')
         g, expert = plan.geometry, plan.model.action_expert
+        if not contract.ENABLED_FEATURES['action_split_attention']:
+            raise RuntimeError('Prefilling the cross K/V needs the split-attention action expert')
         cache = expert.new_split_cache()
         try:
             for step, (features, embedding) in enumerate(plan.contexts):
@@ -213,7 +215,7 @@ def finish(plan, *, proprio, identity):
             _tensor(proprio, (g.depth + 1, 20), torch.float32, 'late proprio')
             actions = plan.actions
             proprio = proprio.to(actions.device)[None, g.depth:g.depth + 1]
-            cache = plan.action_cache if warm else model.action_expert.new_split_cache()
+            cache = plan.action_cache if warm else model.action_expert.new_request_cache()
             for step, (time, next_time) in enumerate(zip(contract.TIMESTEPS, contract.TIMESTEPS[1:])):
                 features, embedding = plan.contexts[step]
                 with cache.step(phase=step + 1):
@@ -224,12 +226,13 @@ def finish(plan, *, proprio, identity):
                         target_chunk=g.depth, projection_cache=cache, **context)
                 actions = model.euler_step(actions, delta, next_time - time)
             actions = actions.detach().cpu().clone()
+            split = bool(contract.ENABLED_FEATURES['action_split_attention'])
             if tuple(actions.shape) != (1, 6, 80) or actions.dtype != torch.float32:
                 raise ValueError('Prepared expert returned an invalid action interface')
             return {'pred_actions_norm': actions, 'execution_witness': dict(
                 original_main_predict_chunk=False, original_main_compile_regions=True,
                 prepared_trunk_before_late_proprio=True, full_context_kv_precomputed=warm,
-                split_attention_action_expert=True, cached_text_history_kv=True,
+                split_attention_action_expert=split, cached_text_history_kv=split,
                 action_expert_layer_parallel_layers=model.action_expert._kv_layers,
                 routed_experts='BF16', dense_ffn='BF16', attention_stabilization='row maximum',
                 video_euler_dtype='bfloat16', action_euler_dtype='float32',

@@ -235,6 +235,7 @@ class NeuronEngine:
         padded_text: bool = True,
         text_key_pack: bool = True,
         layout: str = "shared",
+        features: dict | None = None,
     ) -> None:
         if layout not in LAYOUTS:
             raise ValueError(f"Unknown layout {layout!r}; known: {LAYOUTS}")
@@ -260,6 +261,9 @@ class NeuronEngine:
             text_capacity=int(text_capacity),
             padded_text=bool(padded_text),
             text_key_pack=bool(text_key_pack),
+            # contract.ENABLED_FEATURES values (serve.config.feature_overrides);
+            # None: the served path.
+            features=None if features is None else dict(features),
         )
         if text_key_pack and not padded_text:
             raise ValueError("text_key_pack needs padded_text")

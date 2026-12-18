@@ -60,30 +60,31 @@ MAX_STREAMS = 4
 PHASE_TIMING_ENV = "PRAXIS_TRN_PHASE_TIMING"
 
 
-def configure_features(geometry: dict) -> None:
+def configure_features(geometry: dict, features: dict | None = None) -> None:
     """Bind the geometry and the feature flags before the model modules import.
 
-    The served path turns on ``decoder_cp8``, the local expert routing and
-    ``encoder_sequence_parallel``.
+    ``features`` holds the ``contract.ENABLED_FEATURES`` values of the
+    optimization switches of the serve config
+    (:func:`praxis.aws_trainium.serve.config.feature_overrides`). None gives the
+    switches of the served path: ``decoder_cp8``, ``encoder_sequence_parallel``,
+    the local expert routing and the layer-parallel action K/V on.
     """
     from praxis.aws_trainium.model.chunk_policy.geometry import (
         PolicyGeometry,
         configure_geometry,
     )
+    from praxis.aws_trainium.serve.config import feature_overrides, neuron_settings
 
     configure_geometry(PolicyGeometry(**geometry))
     os.environ.pop("UNSAFE_FP8FNCAST", None)
     from praxis.aws_trainium.model import contract
 
-    features = contract.ENABLED_FEATURES
-    if features["moe_kernel"] != "nkilib_i":
-        raise ValueError("Local expert routing requires the BF16 nkilib_i path")
-    features["moe_local_lookup"] = True
-    features["encoder_rope_norm_kernel"] = False
-    features["encoder_gated_output_projection_kernel"] = False
-    features["encoder_sequence_parallel"] = True
-    features["decoder_cp8"] = True
-    features["action_expert_layer_parallel"] = True
+    if features is None:
+        features = feature_overrides(neuron_settings({}))
+    unknown = sorted(set(features) - set(contract.ENABLED_FEATURES))
+    if unknown:
+        raise ValueError(f"Unknown features {unknown}")
+    contract.ENABLED_FEATURES.update(features)
     from praxis.aws_trainium.model.neuron.decoder_cp import validate_configuration
 
     validate_configuration()
@@ -139,7 +140,7 @@ def main(rank: int, connection, config: dict, frame_buffer) -> None:
 
     try:
         geometries = {d: dict(config["geometry"], depth=d) for d in depths}
-        configure_features(geometries[depths[0]])
+        configure_features(geometries[depths[0]], config.get("features"))
         placement = initialize_parallel_runtime(
             rank,
             config["rendezvous"],
@@ -384,8 +385,9 @@ def main(rank: int, connection, config: dict, frame_buffer) -> None:
             )
             try:
                 t = mark("trunk_ms", t)
-                warm_actions(plan)
-                mark("expert_kv_ms", t)
+                if contract.ENABLED_FEATURES["action_kv_prefill"]:
+                    warm_actions(plan)
+                    mark("expert_kv_ms", t)
             except BaseException:
                 plan.close()
                 raise

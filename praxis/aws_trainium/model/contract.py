@@ -57,7 +57,9 @@ WORLD_SIZE = POLICY_WORKERS + VAE_WORKERS
 PHYSICAL_DEVICES = (0, 1, 2, 3)
 EXPERT_TOKEN_CHUNK_SIZE = 8192
 
-# Describes the fixed implementation; these are not configuration switches.
+# The features of the Neuron path. worker.configure_features sets the switches of
+# the serve config's neuron block (serve/config.py FEATURE_SWITCHES) before the
+# model modules import; the other keys are fixed.
 ENABLED_FEATURES = dict(
     encoder_rope_norm_kernel=False,
     encoder_gated_output_projection_kernel=False,
@@ -98,6 +100,13 @@ ENABLED_FEATURES = dict(
     # cross-layer count and be the TP group size. False: every rank produces every layer's K/V.
     action_expert_layer_parallel=True,
     action_expert_layer_parallel_degree=POLICY_WORKERS,
+    # action_split_attention: the action expert runs its split-attention graphs (new_split_cache).
+    # False: the masked velocity graph with the projection cache (new_projection_cache), the
+    # path before the split; it has no layer-parallel K/V and no prefill.
+    action_split_attention=True,
+    # action_kv_prefill: the plan of a call prefills the split expert's cross K/V of both Euler
+    # steps (prepared_sampler.warm_actions). False: finish produces them after the late proprio.
+    action_kv_prefill=True,
     # One compiled graph per model (VAE chunk, encoder prefix/forward, decoder,
     # action expert); no per-block or per-stage regions.
     full_model_graphs=True,

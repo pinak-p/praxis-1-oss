@@ -158,7 +158,7 @@ def _sample(model, inputs, *, device, compile_backend='neuron'):
         features,embedding=current.core.tap_features,current.core.tap_block0_input
         current._target_taps=None
         if phase==1:
-            current._action_projection_cache=current_model.action_expert.new_split_cache()
+            current._action_projection_cache=current_model.action_expert.new_request_cache()
         cache=current._action_projection_cache
         action_cache=cache
         with cache.step(phase=phase):
