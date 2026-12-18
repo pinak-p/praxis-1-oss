@@ -1,0 +1,78 @@
+# Latency benchmarks of the Trainium server
+
+These scripts measure the latency of `praxis.aws_trainium`: through the
+WebSocket server with a robot-like client, and through the pipeline without
+the server. They need a trn3 host, the container image and the weights of
+the Quick start in `praxis/aws_trainium/README.md`, and the compile cache of
+a first boot. Run them from the root of the repository.
+
+| File | What it does |
+|---|---|
+| `client.py` | Drives a running server like a robot client and prints one JSON line per call |
+| `run_server.sh` | Starts the server, waits until it listens, runs `client.py`, stops the server |
+| `pipeline_calls.py` | Times the calls of `TrainiumPipeline` without the server |
+
+The scripts live under `serve/` because the client imports the server
+packages (`praxis.serve`, `websockets`): `tests/serve/test_serve_isolation.py`
+lists `praxis/aws_trainium/serve/` as a part of the server.
+
+## Server latency
+
+```bash
+bash praxis/aws_trainium/serve/benchmarks/run_server.sh \
+    praxis/aws_trainium/configs/serve_yam_mxfp8.yaml outputs/bench/mxfp8_shared \
+    --set model.checkpoint=checkpoints/praxis-1-yam-mxfp8
+```
+
+- The server boots with the config and the `--set` values. Add
+  `--set neuron.layout=per_depth` for the 4-chip layout, and
+  `--set neuron.cache=DIR` for a cache on another local disk.
+- The boot warmup compiles the graphs of both depths on a cold cache, then
+  runs one session per depth. The client starts after the warmup.
+- The client runs 3 `chunked` sessions of 3 calls (depths 0, 1, 1), then 3
+  `periodic_chunked` sessions of 150 samples. With `--paced` it sends one
+  sample every 1/15 s, like a robot, and reports the duration of each
+  prediction back to the server. The precompute is on (the config default).
+- `CLIENT_ARGS` changes the client options. Without `--paced` the samples go
+  out back to back, so a plan has no head start on its prediction.
+- The output is `OUT_DIR/server.log` and `OUT_DIR/client.jsonl`.
+
+The fields of `client.jsonl`:
+
+| Field | Meaning |
+|---|---|
+| `round_trip_ms` | Client side: from the send of the request to the answer, on the same host |
+| `policy_ms` (`chunked`) | The server's time in the policy for the call |
+| `timing.served_ms` (`periodic_chunked`) | The server's time from the receipt of the prediction sample to the answer. It does not include the network. |
+| `rtc_plan` | How the trunk of the prediction ran: `hit` (planned ahead), `late`, `miss`, `stale` or `none` (a cold start) |
+| `plan_ms` | The worker time of the plan of a hit: the trunk of both Euler steps and the expert cross K/V |
+
+The periodic latency of a warm session is the `served_ms` of its `hit`
+predictions. The first two predictions of each session are cold starts
+(`none`): the first at depth 0, the second at depth 1 without a plan.
+
+## Pipeline calls without the server
+
+```bash
+python -m praxis.aws_trainium.serve.benchmarks.pipeline_calls \
+    --checkpoint checkpoints/praxis-1-yam-mxfp8 --layout shared --save outputs/bench/calls_shared
+```
+
+- It runs 2 sessions of 3 calls (depths 0, 1, 1) and prints, per call, the
+  wall time of `session.step` (`call_ms`), `sample_ms` and `encode_ms`.
+  The first session compiles on a cold cache; read the second.
+- `PRAXIS_TRN_PHASE_TIMING=1` makes the workers synchronize after each
+  sampler phase and report `trunk_ms`, `expert_kv_ms` and
+  `expert_steps_ms`. The synchronizations add a little time.
+- `--save DIR` keeps each call's actions and commands. Run it once per
+  layout to check that `shared` and `per_depth` give the same bits.
+
+## Notes
+
+- Keep the compile cache on a local disk (see "Operation notes" in
+  `praxis/aws_trainium/README.md`).
+- Run one benchmark at a time: the server and `pipeline_calls.py` use the
+  same Neuron cores.
+- The numbers depend on the instance, the SDK and the checkpoint format
+  (BF16 or MXFP8). Report them with the command, the commit, the instance
+  type and the image.
