@@ -2,9 +2,14 @@
 
 These scripts measure the latency of `praxis.aws_trainium`: through the
 WebSocket server with a robot-like client, and through the pipeline without
-the server. They need a trn3 host, the container image and the weights of
-the Quick start in `praxis/aws_trainium/README.md`, and the compile cache of
-a first boot. Run them from the root of the repository.
+the server. They need a Trainium host (trn3, or one trn2.3xlarge with
+`serve_yam_trn2.yaml`), the container image and the weights of the Quick
+start in `praxis/aws_trainium/README.md`, and the compile cache of a first
+boot. Run them from the root of the repository.
+
+Both take a serve config of `praxis/aws_trainium/configs/` and `--set
+key=value` overrides, as `python -m praxis.aws_trainium.serve` does. The
+`neuron` block (`tp_degree`, `layout`, `cache`, ...) is the same in both.
 
 | File | What it does |
 |---|---|
@@ -25,8 +30,10 @@ bash praxis/aws_trainium/serve/benchmarks/run_server.sh \
 ```
 
 - The server boots with the config and the `--set` values. Add
-  `--set neuron.layout=per_depth` for the 4-chip layout, and
+  `--set neuron.layout=per_depth` for the 4-chip layout of trn3, and
   `--set neuron.cache=DIR` for a cache on another local disk.
+- On one trn2.3xlarge, use `praxis/aws_trainium/configs/serve_yam_trn2.yaml`
+  (BF16, `neuron.tp_degree: 4`). MXFP8 runs on trn3 only.
 - The boot warmup compiles the graphs of both depths on a cold cache, then
   runs one session per depth. The client starts after the warmup.
 - The client runs 3 `chunked` sessions of 3 calls (depths 0, 1, 1), then 3
@@ -55,8 +62,14 @@ predictions. The first two predictions of each session are cold starts
 
 ```bash
 python -m praxis.aws_trainium.serve.benchmarks.pipeline_calls \
-    --checkpoint checkpoints/praxis-1-yam-mxfp8 --layout shared --save outputs/bench/calls_shared
+    --config praxis/aws_trainium/configs/serve_yam_mxfp8.yaml --save outputs/bench/calls_shared
 ```
+
+- The pipeline is built as the server builds it
+  (`praxis.aws_trainium.serve.server.build_factory`), with the `model`,
+  `neuron` and `sampler` blocks of the config. The sessions take
+  `max_context_chunks`, `control_mode`, `exec_horizon` and
+  `skip_video_decoder` from its `session` block.
 
 - It runs 2 sessions of 3 calls (depths 0, 1, 1) and prints, per call, the
   wall time of `session.step` (`call_ms`), `sample_ms` and `encode_ms`.
@@ -65,7 +78,8 @@ python -m praxis.aws_trainium.serve.benchmarks.pipeline_calls \
   sampler phase and report `trunk_ms`, `expert_kv_ms` and
   `expert_steps_ms`. The synchronizations add a little time.
 - `--save DIR` keeps each call's actions and commands. Run it once per
-  layout to check that `shared` and `per_depth` give the same bits.
+  layout (`--set neuron.layout=per_depth`) to check that `shared` and
+  `per_depth` give the same bits.
 
 ## Notes
 
