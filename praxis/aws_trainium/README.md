@@ -289,10 +289,16 @@ the host; it has not been tested on Trainium. A prompt longer than
 ### Optimization switches
 
 The `neuron` block also turns each optimization of the Neuron path on or off,
-to measure its contribution (`--set neuron.decoder_cp=off`). The defaults are
-the served path. The nkilib `conv3d` of the 20 VAE encoder convolutions has no
-switch: without it the VAE window graph does not compile (neuronx-cc
-`NCC_ITIN902`) or does not load (DMA descriptor limit). `serve/config.py` `FEATURE_SWITCHES` maps each switch to its
+to measure its contribution (`--set neuron.decoder_cp=off`). The shipped
+configs (`configs/serve_yam*.yaml`) set every switch on. The code defaults
+differ in two switches: `encoder_gated_oproj_kernel` and
+`encoder_rope_norm_kernel` are off when a config does not set them. On trn3
+(BF16, `pipeline_calls.py`, median of 6 depth-1 calls) the two kernels take
+the policy time from 225.2 to 216.2 ms, and the actions differ from those
+without them by 3.5e-2 relative L2. The nkilib `conv3d` of the 20 VAE encoder
+convolutions has no switch: without it the VAE window graph does not compile
+(neuronx-cc `NCC_ITIN902`) or does not load (DMA descriptor limit).
+`serve/config.py` `FEATURE_SWITCHES` maps each switch to its
 `contract.ENABLED_FEATURES` key; `worker.configure_features` sets them before
 the model modules import. Each switch can change the output bits.
 

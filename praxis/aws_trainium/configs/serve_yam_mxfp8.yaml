@@ -18,6 +18,18 @@ neuron:
   layout: shared               # shared: one worker group (8 LNC2 cores, 2 chips) serves depths 0 and 1;
                                # per_depth: one group per depth (16 cores, 4 chips)
   core_offsets: [0, 8]         # first LNC2 core of each worker group (shared uses the first)
+  # Optimization switches (praxis/aws_trainium/README.md, "Optimization switches"):
+  # all on. Turn one off with --set neuron.<name>=off to measure it.
+  qkv_kernel: on                 # nkilib fused QKV, encoder and decoder
+  moe_kernel: nkilib_i           # BF16 routed experts: nkilib_i | nkilib_b | runway
+  moe_local_routing: on          # one-compare local expert routes
+  decoder_cp: on                 # decoder context parallelism (CP8)
+  encoder_sp: on                 # encoder sequence parallelism
+  encoder_gated_oproj_kernel: on # NKI gated attention output + o-proj (encoder)
+  encoder_rope_norm_kernel: on   # NKI RoPE + QK-norm (encoder)
+  action_split_attention: on     # split-attention action expert
+  action_layer_parallel_kv: on   # layer-parallel cross K/V of the action expert
+  action_kv_prefill: on          # the plan prefills the expert's cross K/V
 sampler:
   num_steps: 2           # Euler steps per chunk (Neuron: 2)
   cfg_scale: 1.0         # text guidance scale of the actions (Neuron: 1.0)
